@@ -45,7 +45,7 @@ fun OpenGazetteApp() {
 
     MaterialTheme(colorScheme = colors) {
         Scaffold(
-            topBar = { TopAppBar(title = { Text("Open-Gazette") }) },
+            topBar = { TopAppBar(title = { Text("OpenGazette") }) },
             bottomBar = {
                 NavigationBar {
                     tabs.forEachIndexed { index, (label, icon) ->
