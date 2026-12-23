@@ -131,26 +131,30 @@ object DocDownloader {
         val target = File(dir, "${doc.sourceId}_$safeId.$ext")
 
         if (!target.exists() || target.length() == 0L) {
-            val downloadUrl = when (doc.sourceId) {
-                "dli" -> resolveDliPdf(doc)
-                "indiacode" -> resolveIndiaCodePdf(doc)
-                else -> error("Downloader not ready for ${doc.sourceName}")
-            }
             val temp = File(dir, "${target.name}.tmp")
-            val req = HttpProvider.buildRequest(downloadUrl, referer = doc.detailUrl)
             try {
-                HttpProvider.client.newCall(req).execute().use { res ->
-                    if (!res.isSuccessful) error("Download failed (HTTP ${res.code} from ${req.url.host})")
-                    val body = res.body ?: error("Empty response")
-                    body.byteStream().use { input ->
-                        temp.outputStream().use { output -> input.copyTo(output) }
+                if (doc.sourceId == "indiacode" && doc.format == DocFormat.TEXT) {
+                    temp.writeText(resolveIndiaCodeText(doc), Charsets.UTF_8)
+                } else {
+                    val downloadUrl = when (doc.sourceId) {
+                        "dli" -> resolveDliPdf(doc)
+                        "indiacode" -> resolveIndiaCodePdf(doc)
+                        else -> error("Downloader not ready for ${doc.sourceName}")
                     }
-                }
-                if (doc.format == DocFormat.PDF) {
-                    val header = ByteArray(4)
-                    val count = temp.inputStream().use { it.read(header) }
-                    if (count < 4 || String(header) != "%PDF") {
-                        error("Source returned a webpage instead of a PDF")
+                    val req = HttpProvider.buildRequest(downloadUrl, referer = doc.detailUrl)
+                    HttpProvider.client.newCall(req).execute().use { res ->
+                        if (!res.isSuccessful) error("Download failed (HTTP ${res.code} from ${req.url.host})")
+                        val body = res.body ?: error("Empty response")
+                        body.byteStream().use { input ->
+                            temp.outputStream().use { output -> input.copyTo(output) }
+                        }
+                    }
+                    if (doc.format == DocFormat.PDF) {
+                        val header = ByteArray(4)
+                        val count = temp.inputStream().use { it.read(header) }
+                        if (count < 4 || String(header) != "%PDF") {
+                            error("Source returned a webpage instead of a PDF")
+                        }
                     }
                 }
                 if (target.exists()) target.delete()
@@ -179,35 +183,107 @@ object DocDownloader {
     }
 
     private fun resolveIndiaCodePdf(doc: DocItem): String {
-        val html = HttpProvider.getText(doc.detailUrl, referer = "https://www.indiacode.nic.in/")
-        val parsed = Jsoup.parse(html, doc.detailUrl)
+        val bundlesUrl = doc.detailUrl.substringBefore("?").trimEnd('/') + "/bundles"
+        val bundles = HttpProvider.getJson(bundlesUrl)
+            .optJSONObject("_embedded")
+            ?.optJSONArray("bundles")
+            ?: error("No PDF attached to this India Code record yet")
 
-        val metaPdf = parsed.selectFirst("meta[name=citation_pdf_url]")
-            ?.absUrl("content")
-            ?.takeIf { it.isNotBlank() }
-        if (metaPdf != null) return metaPdf
+        val candidates = mutableListOf<JSONObject>()
+        for (i in 0 until bundles.length()) {
+            val b = bundles.getJSONObject(i)
+            val name = b.optString("name")
+            if (!name.equals("THUMBNAIL", ignoreCase = true) && !name.equals("LICENSE", ignoreCase = true)) {
+                candidates += b
+            }
+        }
+        candidates.sortBy { if (it.optString("name").equals("ORIGINAL", ignoreCase = true)) 0 else 1 }
 
-        val bitstreamPdf = parsed.select("a[href*=/bitstream/]")
-            .firstOrNull { it.attr("href").contains(".pdf", ignoreCase = true) }
-            ?.absUrl("href")
-            ?.takeIf { it.isNotBlank() }
-        if (bitstreamPdf != null) return bitstreamPdf
+        for (bundle in candidates) {
+            val bitstreamsUrl = bundle.optJSONObject("_links")
+                ?.optJSONObject("bitstreams")
+                ?.optString("href")
+                .orEmpty()
+                .replaceFirst("http://indiacode.gov.in", "https://indiacode.gov.in")
+                .ifBlank {
+                    "https://indiacode.gov.in/server/api/core/bundles/${bundle.optString("uuid")}/bitstreams"
+                }
 
-        val anyPdf = parsed.select("a[href*=.pdf]")
-            .firstOrNull()
-            ?.absUrl("href")
-            ?.takeIf { it.isNotBlank() }
-        if (anyPdf != null) return anyPdf
+            val bitstreams = runCatching {
+                HttpProvider.getJson(bitstreamsUrl)
+                    .optJSONObject("_embedded")
+                    ?.optJSONArray("bitstreams")
+            }.getOrNull() ?: continue
 
-        val embeddedPdf = parsed.selectFirst("iframe[src*=.pdf], embed[src*=.pdf]")
-            ?.absUrl("src")
-            ?.takeIf { it.isNotBlank() }
-            ?: parsed.selectFirst("object[data*=.pdf]")
-                ?.absUrl("data")
-                ?.takeIf { it.isNotBlank() }
-        if (embeddedPdf != null) return embeddedPdf
+            var fallbackUrl: String? = null
+            for (j in 0 until bitstreams.length()) {
+                val bs = bitstreams.getJSONObject(j)
+                val bsName = bs.optString("name")
+                val contentUrl = bs.optJSONObject("_links")
+                    ?.optJSONObject("content")
+                    ?.optString("href")
+                    .orEmpty()
+                    .replaceFirst("http://indiacode.gov.in", "https://indiacode.gov.in")
+                    .ifBlank {
+                        "https://indiacode.gov.in/server/api/core/bitstreams/${bs.optString("uuid")}/content"
+                    }
 
-        error("No PDF link found on this Act page (${parsed.title().ifBlank { "no title" }})")
+                if (bsName.endsWith(".pdf", ignoreCase = true)) return contentUrl
+                if (fallbackUrl == null &&
+                    bundle.optString("name").equals("ORIGINAL", ignoreCase = true) &&
+                    !bsName.endsWith(".jpg", ignoreCase = true) &&
+                    !bsName.endsWith(".png", ignoreCase = true) &&
+                    !bsName.endsWith(".txt", ignoreCase = true)
+                ) {
+                    fallbackUrl = contentUrl
+                }
+            }
+            if (fallbackUrl != null) return fallbackUrl
+        }
+        error("No PDF attached to this India Code record yet")
+    }
+
+    private fun resolveIndiaCodeText(doc: DocItem): String {
+        val item = HttpProvider.getJson(doc.detailUrl)
+        val metadata = item.optJSONObject("metadata")
+        fun first(key: String): String? = metadata
+            ?.optJSONArray(key)
+            ?.optJSONObject(0)
+            ?.optString("value")
+            ?.takeIf { it.isNotBlank() && it != "null" }
+
+        val actName = first("dc.identifier.act_name")
+        val sectionNo = first("dc.identifier.section_number")
+        val title = item.optString("name")
+            .ifBlank { first("dc.title").orEmpty() }
+            .ifBlank { doc.title }
+        val state = first("dc.identifier.state_name")
+        val year = first("dc.date.act_year") ?: first("dc.date.issued")?.take(4)
+        val rawNote = first("dc.identifier.section_page_note")
+            ?: error("No section text found in this India Code record")
+
+        val header = buildString {
+            if (!actName.isNullOrBlank()) appendLine(actName)
+            if (!sectionNo.isNullOrBlank()) append("Section $sectionNo — ")
+            appendLine(title)
+            val meta = listOfNotNull(state, year).joinToString(" • ")
+            if (meta.isNotBlank()) appendLine(meta)
+            appendLine()
+        }
+        return header + htmlToReadableText(rawNote)
+    }
+
+    private fun htmlToReadableText(rawHtml: String): String {
+        val token = "__OG_NL__"
+        val normalized = rawHtml
+            .replace(Regex("(?i)<br\\s*/?>"), " $token ")
+            .replace(Regex("(?i)<hr[^>]*>"), " $token$token ")
+            .replace(Regex("(?i)</?(p|div|li|tr)[^>]*>"), " $token ")
+        return Jsoup.parse(normalized).text()
+            .replace(token, "\n")
+            .replace(Regex("[ \\t]*\\n[ \\t]*"), "\n")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
     }
 }
 
