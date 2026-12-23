@@ -136,12 +136,19 @@ object DocDownloader {
                 if (doc.sourceId == "indiacode" && doc.format == DocFormat.TEXT) {
                     temp.writeText(resolveIndiaCodeText(doc), Charsets.UTF_8)
                 } else {
-                    val downloadUrl = when (doc.sourceId) {
+                                        val downloadUrl = when (doc.sourceId) {
                         "dli" -> resolveDliPdf(doc)
                         "indiacode" -> resolveIndiaCodePdf(doc)
+                        "egazette" -> resolveEGazettePdf(doc)
                         else -> error("Downloader not ready for ${doc.sourceName}")
                     }
-                    val req = HttpProvider.buildRequest(downloadUrl, referer = doc.detailUrl)
+                    val referer = if (doc.sourceId == "egazette" && doc.detailUrl.contains("egazette.gov.in")) {
+                        "https://egazette.gov.in/"
+                    } else {
+                        doc.detailUrl
+                    }
+                    val req = HttpProvider.buildRequest(downloadUrl, referer = referer)
+
                     HttpProvider.client.newCall(req).execute().use { res ->
                         if (!res.isSuccessful) error("Download failed (HTTP ${res.code} from ${req.url.host})")
                         val body = res.body ?: error("Empty response")
@@ -180,6 +187,13 @@ object DocDownloader {
             }
         }
         error("No PDF found in this Digital Library record")
+    }
+    private fun resolveEGazettePdf(doc: DocItem): String {
+        return if (doc.detailUrl.startsWith("https://archive.org/metadata/")) {
+            resolveDliPdf(doc)
+        } else {
+            doc.detailUrl
+        }
     }
 
     private fun resolveIndiaCodePdf(doc: DocItem): String {
