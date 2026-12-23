@@ -11,7 +11,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import org.jsoup.Jsoup
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -71,7 +70,7 @@ object HttpProvider {
         .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
-    fun buildRequest(url: String, referer: String? = null): Request {
+    fun buildRequest(url: String, referer: String? = null, accept: String? = null): Request {
         return Request.Builder()
             .url(url)
             .header(
@@ -80,7 +79,7 @@ object HttpProvider {
             )
             .header(
                 "Accept",
-                "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf;q=0.9,*/*;q=0.8"
+                accept ?: "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf;q=0.9,*/*;q=0.8"
             )
             .header("Accept-Language", "en-IN,en;q=0.9")
             .apply {
@@ -89,12 +88,18 @@ object HttpProvider {
             .build()
     }
 
-    fun getText(url: String, referer: String? = null): String {
-        val req = buildRequest(url, referer)
+    fun getText(url: String, referer: String? = null, accept: String? = null): String {
+        val req = buildRequest(url, referer, accept)
         client.newCall(req).execute().use { res ->
             if (!res.isSuccessful) error("HTTP ${res.code} from ${req.url.host}")
             return res.body?.string().orEmpty()
         }
+    }
+
+    fun getJson(url: String): JSONObject {
+        return JSONObject(
+            getText(url, accept = "application/json, application/hal+json, */*")
+        )
     }
 }
 
@@ -162,145 +167,126 @@ class DliExtension : GovExtension {
 class IndiaCodeExtension : GovExtension {
     override val id = "indiacode"
     override val name = "India Code"
-    override val domain = "indiacode.nic.in"
-    override val summary = "Central and state acts and subordinate legislation"
+    override val domain = "indiacode.gov.in"
+    override val summary = "Central and state acts, rules, and sections"
     override val live = true
 
-    private val base = "https://www.indiacode.nic.in"
+    private val base = "https://indiacode.gov.in"
+    private val searchEndpoint = "$base/server/api/discover/search/objects"
 
     override suspend fun browse(page: Int, sort: BrowseSort, apiKey: String): List<DocItem> =
         withContext(Dispatchers.IO) {
-            val offset = ((page.coerceAtLeast(1) - 1) * 20).toString()
-            val primary = "$base/handle/123456789/1362/browse".toHttpUrl().newBuilder()
-                .addQueryParameter("rpp", "20")
-                .addQueryParameter("offset", offset)
-                .addQueryParameter("type", if (sort == BrowseSort.POPULAR) "title" else "dateissued")
-                .addQueryParameter("order", if (sort == BrowseSort.POPULAR) "ASC" else "DESC")
+            val apiPage = (page - 1).coerceAtLeast(0).toString()
+            val primaryUrl = searchEndpoint.toHttpUrl().newBuilder()
+                .addQueryParameter("size", "20")
+                .addQueryParameter("page", apiPage)
+                .apply {
+                    if (sort == BrowseSort.POPULAR) {
+                        addQueryParameter("f.identifier_collection", "ACT,equals")
+                    } else {
+                        addQueryParameter("sort", "dc.date.accessioned,DESC")
+                    }
+                }
                 .build()
                 .toString()
 
-            val html = HttpProvider.getText(primary, referer = "$base/")
-            val parsed = parseRows(html, base)
-            if (parsed.isNotEmpty()) return@withContext parsed
+            val primary = runCatching { fetchObjects(primaryUrl) }
+            if (primary.isSuccess) {
+                val list = primary.getOrThrow()
+                if (list.isNotEmpty() || sort == BrowseSort.POPULAR) return@withContext list
+            }
 
-            val fallback = "$base/handle/123456789/1362/browse".toHttpUrl().newBuilder()
-                .addQueryParameter("rpp", "20")
-                .addQueryParameter("offset", offset)
-                .addQueryParameter("type", "title")
-                .addQueryParameter("order", "ASC")
+            val fallbackUrl = searchEndpoint.toHttpUrl().newBuilder()
+                .addQueryParameter("size", "20")
+                .addQueryParameter("page", apiPage)
                 .build()
                 .toString()
-            val fallbackHtml = HttpProvider.getText(fallback, referer = "$base/")
-            val fallbackItems = parseRows(fallbackHtml, base)
-            if (fallbackItems.isNotEmpty()) return@withContext fallbackItems
-
-            val pageTitle = Jsoup.parse(fallbackHtml).title().ifBlank { "no title" }
-            error("India Code returned no recognizable items (page: $pageTitle)")
+            fetchObjects(fallbackUrl)
         }
 
     override suspend fun search(query: String, apiKey: String): List<DocItem> =
         withContext(Dispatchers.IO) {
-            val primary = "$base/handle/123456789/1362/simple-search".toHttpUrl().newBuilder()
+            val url = searchEndpoint.toHttpUrl().newBuilder()
                 .addQueryParameter("query", query)
-                .addQueryParameter("rpp", "20")
+                .addQueryParameter("size", "20")
+                .addQueryParameter("page", "0")
                 .build()
                 .toString()
-
-            val html = HttpProvider.getText(primary, referer = "$base/")
-            val parsed = parseRows(html, base)
-            if (parsed.isNotEmpty()) return@withContext parsed
-
-            val fallback = "$base/simple-search".toHttpUrl().newBuilder()
-                .addQueryParameter("query", query)
-                .addQueryParameter("rpp", "20")
-                .build()
-                .toString()
-            val fallbackHtml = HttpProvider.getText(fallback, referer = "$base/")
-            val fallbackItems = parseRows(fallbackHtml, base)
-            if (fallbackItems.isNotEmpty()) return@withContext fallbackItems
-
-            val lower = fallbackHtml.lowercase()
-            if (lower.contains("no results") || lower.contains("produced no")) {
-                return@withContext emptyList()
-            }
-            val pageTitle = Jsoup.parse(fallbackHtml).title().ifBlank { "no title" }
-            error("India Code search could not parse results (page: $pageTitle)")
+            fetchObjects(url)
         }
 
-    private fun parseRows(html: String, baseUrl: String): List<DocItem> {
-        val doc = Jsoup.parse(html, baseUrl)
-        val fromTables = doc.select("table tr").mapNotNull { row ->
-            val cols = row.select("td")
-            if (cols.isEmpty()) return@mapNotNull null
-            val linkEl = cols.firstNotNullOfOrNull { col ->
-                col.selectFirst("a[href*=/handle/123456789/], a[href*=show-data]")
-            } ?: return@mapNotNull null
-            val href = linkEl.absUrl("href")
-            if (isSkippedLink(href)) return@mapNotNull null
+    private fun fetchObjects(url: String): List<DocItem> {
+        val objects = HttpProvider.getJson(url)
+            .optJSONObject("_embedded")
+            ?.optJSONObject("searchResult")
+            ?.optJSONObject("_embedded")
+            ?.optJSONArray("objects")
+            ?: return emptyList()
 
-            val texts = cols.map { it.text().trim() }.filter { it.isNotBlank() }
-            val linkText = linkEl.text().trim()
-            val isGeneric = isGenericLabel(linkText)
-            val title = if (!isGeneric && linkText.length > 3) {
-                linkText
-            } else {
-                texts.filterNot { isGenericLabel(it) }.maxByOrNull { it.length }.orEmpty()
-            }
-            if (title.isBlank()) return@mapNotNull null
+        return buildList {
+            for (i in 0 until objects.length()) {
+                val item = objects.optJSONObject(i)
+                    ?.optJSONObject("_embedded")
+                    ?.optJSONObject("indexableObject")
+                    ?: continue
 
-            val subtitle = texts
-                .filterNot { it == title || isGenericLabel(it) }
-                .take(2)
-                .joinToString(" • ")
+                val uuid = item.optString("uuid").ifBlank { item.optString("id") }
+                if (uuid.isBlank()) continue
 
-            DocItem(
-                id = href.substringAfterLast("/").ifBlank { title.hashCode().toString() },
-                sourceId = id,
-                sourceName = name,
-                title = title,
-                subtitle = subtitle,
-                detailUrl = href,
-                format = DocFormat.PDF
-            )
-        }
-        if (fromTables.isNotEmpty()) return fromTables.distinctBy { it.detailUrl }
+                val metadata = item.optJSONObject("metadata")
+                val collection = metaFirst(metadata, "dc.identifier.collection").orEmpty()
+                val rawTitle = item.optString("name")
+                    .ifBlank { metaFirst(metadata, "dc.title").orEmpty() }
+                    .ifBlank { uuid }
+                val sectionNo = metaFirst(metadata, "dc.identifier.section_number")
+                val isSectionWithText = collection.equals("SECTION", ignoreCase = true) &&
+                    !metaFirst(metadata, "dc.identifier.section_page_note").isNullOrBlank()
 
-        return doc.select("a[href*=/handle/123456789/], a[href*=show-data]")
-            .mapNotNull { linkEl ->
-                val href = linkEl.absUrl("href")
-                val text = linkEl.text().trim()
-                if (isSkippedLink(href) || text.length < 4 || isGenericLabel(text)) {
-                    return@mapNotNull null
+                val title = if (collection.equals("SECTION", ignoreCase = true) && !sectionNo.isNullOrBlank()) {
+                    "Sec. $sectionNo: $rawTitle"
+                } else {
+                    rawTitle
                 }
-                DocItem(
-                    id = href.substringAfterLast("/").ifBlank { text.hashCode().toString() },
-                    sourceId = id,
-                    sourceName = name,
-                    title = text,
-                    subtitle = "",
-                    detailUrl = href,
-                    format = DocFormat.PDF
+
+                val state = metaFirst(metadata, "dc.identifier.state_name")
+                val actName = metaFirst(metadata, "dc.identifier.act_name")?.takeIf { it != rawTitle }
+                val year = metaFirst(metadata, "dc.date.act_year")
+                    ?: metaFirst(metadata, "dc.date.issued")?.take(4)
+
+                val subtitle = listOfNotNull(
+                    collection.ifBlank { null },
+                    state,
+                    actName,
+                    year
+                ).joinToString(" • ")
+
+                val detailUrl = item.optJSONObject("_links")
+                    ?.optJSONObject("self")
+                    ?.optString("href")
+                    .orEmpty()
+                    .replaceFirst("http://indiacode.gov.in", base)
+                    .ifBlank { "$base/server/api/core/items/$uuid" }
+
+                add(
+                    DocItem(
+                        id = uuid,
+                        sourceId = id,
+                        sourceName = name,
+                        title = title,
+                        subtitle = subtitle,
+                        detailUrl = detailUrl,
+                        format = if (isSectionWithText) DocFormat.TEXT else DocFormat.PDF
+                    )
                 )
             }
-            .distinctBy { it.detailUrl }
+        }.distinctBy { it.id }
     }
 
-    private fun isGenericLabel(text: String): Boolean {
-        return text.equals("View", ignoreCase = true) ||
-            text.equals("View...", ignoreCase = true) ||
-            text.equals("Read", ignoreCase = true) ||
-            text.equals("Details", ignoreCase = true)
-    }
-
-    private fun isSkippedLink(href: String): Boolean {
-        if (href.isBlank()) return true
-        val clean = href.substringBefore("#").trimEnd('/')
-        if (clean.endsWith("/handle/123456789/1362")) return true
-        return clean.contains("/browse") ||
-            clean.contains("/simple-search") ||
-            clean.contains("/submit") ||
-            clean.contains("logout") ||
-            clean.contains("login")
+    private fun metaFirst(metadata: JSONObject?, key: String): String? {
+        return metadata?.optJSONArray(key)
+            ?.optJSONObject(0)
+            ?.optString("value")
+            ?.takeIf { it.isNotBlank() && it != "null" }
     }
 }
 
