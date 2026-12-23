@@ -250,21 +250,38 @@ private class PdfHandle(file: File) {
     val pageCount: Int
         get() = synchronized(lock) { if (closed) 0 else renderer.pageCount }
 
-    fun renderPage(index: Int): Bitmap? = synchronized(lock) {
-        if (closed || index !in 0 until renderer.pageCount) return null
-        val page = renderer.openPage(index)
-        try {
-            val scale = (1400f / page.width).coerceIn(1f, 3f)
-            val w = (page.width * scale).toInt()
-            val h = (page.height * scale).toInt()
-            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
-                bmp.eraseColor(AndroidColor.WHITE)
-                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+    fun renderPage(index: Int): Bitmap? {
+        return synchronized(lock) {
+            if (closed || index !in 0 until renderer.pageCount) {
+                null
+            } else {
+                val page = renderer.openPage(index)
+                try {
+                    val scale = (1400f / page.width).coerceIn(1f, 3f)
+                    val w = (page.width * scale).toInt()
+                    val h = (page.height * scale).toInt()
+                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
+                        bmp.eraseColor(AndroidColor.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    }
+                } finally {
+                    page.close()
+                }
             }
-        } finally {
-            page.close()
         }
     }
+
+    fun close() {
+        synchronized(lock) {
+            if (!closed) {
+                closed = true
+                runCatching { renderer.close() }
+                runCatching { pfd.close() }
+            }
+        }
+    }
+}
+
 
     fun close() = synchronized(lock) {
         if (closed) return
