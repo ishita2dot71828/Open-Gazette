@@ -28,6 +28,18 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+        signingConfigs {
+        getByName("debug") {
+            val ks = System.getenv("HOME")?.let { file("$it/.android/debug.keystore") }
+            if (ks != null && ks.exists()) {
+                storeFile = ks
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
 }
 
 dependencies {
