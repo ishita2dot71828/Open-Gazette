@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Open-Gazette"
+rootProject.name = "OpenGazette"
 include(":app")
