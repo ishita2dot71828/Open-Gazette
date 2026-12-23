@@ -282,15 +282,6 @@ private class PdfHandle(file: File) {
     }
 }
 
-
-    fun close() = synchronized(lock) {
-        if (closed) return
-        closed = true
-        runCatching { renderer.close() }
-        runCatching { pfd.close() }
-    }
-}
-
 private fun pdfColorFilter(mode: PdfMode): ColorFilter? = when (mode) {
     PdfMode.NORMAL -> null
     PdfMode.WARM -> ColorFilter.colorMatrix(
