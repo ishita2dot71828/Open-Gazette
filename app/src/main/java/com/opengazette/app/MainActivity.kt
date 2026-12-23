@@ -4,19 +4,18 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bookmarks
-import androidx.compose.material.icons.filled.Extension
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -29,8 +28,12 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun OpenGazetteApp() {
     val context = LocalContext.current
-    val store = remember { SettingsStore(context) }
-    var settings by remember { mutableStateOf(store.load()) }
+    val settingsStore = remember { SettingsStore(context) }
+    val extensionStore = remember { ExtensionStore(context) }
+
+    var settings by remember { mutableStateOf(settingsStore.load()) }
+    var installed by remember { mutableStateOf(extensionStore.installedIds()) }
+    var selected by remember { mutableIntStateOf(1) }
 
     val colors = if (settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         dynamicDarkColorScheme(context)
@@ -44,7 +47,6 @@ fun OpenGazetteApp() {
         "Search" to Icons.Filled.Search,
         "Settings" to Icons.Filled.Settings
     )
-    var selected by remember { mutableIntStateOf(0) }
 
     MaterialTheme(colorScheme = colors) {
         Scaffold(
@@ -62,22 +64,148 @@ fun OpenGazetteApp() {
                 }
             }
         ) { padding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-            ) {
-                if (selected == 3) {
-                    SettingsScreen(
+            Box(Modifier.fillMaxSize().padding(padding)) {
+                when (selected) {
+                    0 -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("Library — saved documents appear here next")
+                    }
+                    1 -> ExtensionsTab(
+                        installed = installed,
+                        onToggle = { installed = extensionStore.toggle(it) }
+                    )
+                    2 -> SearchTab(
+                        installed = installed,
+                        apiKey = settings.ogdApiKey
+                    )
+                    3 -> SettingsScreen(
                         settings = settings,
-                        onUpdate = { updated ->
-                            settings = updated
-                            store.save(updated)
+                        onUpdate = {
+                            settings = it
+                            settingsStore.save(it)
                         }
                     )
-                } else {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("${tabs[selected].first} — ready for sources")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ExtensionsTab(installed: Set<String>, onToggle: (String) -> Unit) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        items(ExtensionCatalog.all, key = { it.id }) { ext ->
+            val isAdded = ext.id in installed
+            ElevatedCard(Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(ext.name, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            ext.domain,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            ext.summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    if (isAdded) {
+                        OutlinedButton(onClick = { onToggle(ext.id) }) { Text("Remove") }
+                    } else {
+                        Button(onClick = { onToggle(ext.id) }, enabled = ext.live) {
+                            Text(if (ext.live) "Install" else "Soon")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SearchTab(installed: Set<String>, apiKey: String) {
+    var query by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<DocItem>>(emptyList()) }
+    var status by remember { mutableStateOf("Install extensions, then search.") }
+    var loading by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    val activeSources = remember(installed) {
+        ExtensionCatalog.all.filter { it.id in installed && it.live }
+    }
+
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            label = { Text("Search across ${activeSources.size} active source(s)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            trailingIcon = {
+                IconButton(
+                    enabled = !loading && query.isNotBlank() && activeSources.isNotEmpty(),
+                    onClick = {
+                        scope.launch {
+                            loading = true
+                            status = "Searching..."
+                            val found = mutableListOf<DocItem>()
+                            val errors = mutableListOf<String>()
+                            for (source in activeSources) {
+                                runCatching { source.search(query.trim(), apiKey) }
+                                    .onSuccess { found += it }
+                                    .onFailure { errors += "${source.name}: ${it.message}" }
+                            }
+                            results = found
+                            status = when {
+                                found.isNotEmpty() -> "${found.size} results"
+                                errors.isNotEmpty() -> errors.joinToString("\n")
+                                else -> "No matching documents found"
+                            }
+                            loading = false
+                        }
+                    }
+                ) {
+                    Icon(Icons.Filled.Search, contentDescription = "Search")
+                }
+            }
+        )
+
+        Spacer(Modifier.height(10.dp))
+        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        Text(
+            status,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(8.dp))
+
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(results, key = { "${it.sourceId}_${it.id}" }) { doc ->
+                ElevatedCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text(doc.title, style = MaterialTheme.typography.titleSmall)
+                        if (doc.subtitle.isNotBlank()) {
+                            Text(
+                                doc.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            doc.sourceName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                     }
                 }
             }
