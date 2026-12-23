@@ -6,13 +6,18 @@ import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -33,11 +38,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -131,13 +137,10 @@ object DocDownloader {
                 else -> error("Downloader not ready for ${doc.sourceName}")
             }
             val temp = File(dir, "${target.name}.tmp")
-            val req = Request.Builder()
-                .url(downloadUrl)
-                .header("User-Agent", "OpenGazette/0.1 (Android; OpenSource)")
-                .build()
+            val req = HttpProvider.buildRequest(downloadUrl, referer = doc.detailUrl)
             try {
                 HttpProvider.client.newCall(req).execute().use { res ->
-                    if (!res.isSuccessful) error("Download failed (HTTP ${res.code})")
+                    if (!res.isSuccessful) error("Download failed (HTTP ${res.code} from ${req.url.host})")
                     val body = res.body ?: error("Empty response")
                     body.byteStream().use { input ->
                         temp.outputStream().use { output -> input.copyTo(output) }
@@ -176,12 +179,35 @@ object DocDownloader {
     }
 
     private fun resolveIndiaCodePdf(doc: DocItem): String {
-        val html = HttpProvider.getText(doc.detailUrl)
-        val parsed = Jsoup.parse(html, "https://www.indiacode.nic.in")
-        return parsed.select("a[href*=/bitstream/]")
+        val html = HttpProvider.getText(doc.detailUrl, referer = "https://www.indiacode.nic.in/")
+        val parsed = Jsoup.parse(html, doc.detailUrl)
+
+        val metaPdf = parsed.selectFirst("meta[name=citation_pdf_url]")
+            ?.absUrl("content")
+            ?.takeIf { it.isNotBlank() }
+        if (metaPdf != null) return metaPdf
+
+        val bitstreamPdf = parsed.select("a[href*=/bitstream/]")
             .firstOrNull { it.attr("href").contains(".pdf", ignoreCase = true) }
             ?.absUrl("href")
-            ?: error("No PDF link found on this Act page")
+            ?.takeIf { it.isNotBlank() }
+        if (bitstreamPdf != null) return bitstreamPdf
+
+        val anyPdf = parsed.select("a[href*=.pdf]")
+            .firstOrNull()
+            ?.absUrl("href")
+            ?.takeIf { it.isNotBlank() }
+        if (anyPdf != null) return anyPdf
+
+        val embeddedPdf = parsed.selectFirst("iframe[src*=.pdf], embed[src*=.pdf]")
+            ?.absUrl("src")
+            ?.takeIf { it.isNotBlank() }
+            ?: parsed.selectFirst("object[data*=.pdf]")
+                ?.absUrl("data")
+                ?.takeIf { it.isNotBlank() }
+        if (embeddedPdf != null) return embeddedPdf
+
+        error("No PDF link found on this Act page (${parsed.title().ifBlank { "no title" }})")
     }
 }
 
@@ -194,7 +220,7 @@ fun LibraryTab(
     if (items.isEmpty()) {
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Text(
-                "No saved documents yet. Open a result from Search to cache it offline.",
+                "No saved documents yet. Open a result from Search or Browse to cache it offline.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -246,26 +272,60 @@ private class PdfHandle(file: File) {
     private var closed = false
     private val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
     private val renderer = PdfRenderer(pfd)
+    private val ratios = mutableMapOf<Int, Float>()
+    val defaultRatio: Float
+
+    private val maxCacheKb = (Runtime.getRuntime().maxMemory() / 1024L / 8L)
+        .toInt()
+        .coerceIn(16 * 1024, 64 * 1024)
+
+    private val cache = object : LruCache<Int, Bitmap>(maxCacheKb) {
+        override fun sizeOf(key: Int, value: Bitmap): Int {
+            return (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
+
+    init {
+        defaultRatio = if (renderer.pageCount > 0) {
+            val first = renderer.openPage(0)
+            try {
+                (first.width.toFloat() / first.height.toFloat()).coerceIn(0.3f, 3f)
+            } finally {
+                first.close()
+            }
+        } else {
+            0.707f
+        }
+    }
 
     val pageCount: Int
         get() = synchronized(lock) { if (closed) 0 else renderer.pageCount }
+
+    fun aspectRatio(index: Int): Float {
+        return synchronized(lock) { ratios[index] ?: defaultRatio }
+    }
 
     fun renderPage(index: Int): Bitmap? {
         return synchronized(lock) {
             if (closed || index !in 0 until renderer.pageCount) {
                 null
             } else {
-                val page = renderer.openPage(index)
-                try {
-                    val scale = (1400f / page.width).coerceIn(1f, 3f)
-                    val w = (page.width * scale).toInt()
-                    val h = (page.height * scale).toInt()
-                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
-                        bmp.eraseColor(AndroidColor.WHITE)
-                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                cache.get(index) ?: run {
+                    val page = renderer.openPage(index)
+                    try {
+                        ratios[index] = (page.width.toFloat() / page.height.toFloat())
+                            .coerceIn(0.3f, 3f)
+                        val scale = (1400f / page.width).coerceIn(1f, 3f)
+                        val w = (page.width * scale).toInt()
+                        val h = (page.height * scale).toInt()
+                        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
+                            bmp.eraseColor(AndroidColor.WHITE)
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            cache.put(index, bmp)
+                        }
+                    } finally {
+                        page.close()
                     }
-                } finally {
-                    page.close()
                 }
             }
         }
@@ -275,6 +335,7 @@ private class PdfHandle(file: File) {
         synchronized(lock) {
             if (!closed) {
                 closed = true
+                cache.evictAll()
                 runCatching { renderer.close() }
                 runCatching { pfd.close() }
             }
@@ -323,6 +384,41 @@ private fun pdfBackdrop(mode: PdfMode): Color = when (mode) {
     PdfMode.DARK -> Color(0xFF17140F)
 }
 
+@Composable
+private fun PdfScrollPage(
+    handle: PdfHandle,
+    index: Int,
+    mode: PdfMode
+) {
+    val bitmap by produceState<Bitmap?>(initialValue = null, handle, index) {
+        value = withContext(Dispatchers.IO) { handle.renderPage(index) }
+    }
+    val ratio = bitmap?.let {
+        (it.width.toFloat() / it.height.toFloat()).coerceIn(0.3f, 3f)
+    } ?: handle.aspectRatio(index)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(ratio)
+            .padding(horizontal = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        val bmp = bitmap
+        if (bmp == null) {
+            CircularProgressIndicator(strokeWidth = 2.dp)
+        } else {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Page ${index + 1}",
+                contentScale = ContentScale.Fit,
+                colorFilter = pdfColorFilter(mode),
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PdfReaderScreen(
@@ -331,20 +427,41 @@ fun PdfReaderScreen(
     onModeChange: (PdfMode) -> Unit,
     onClose: () -> Unit
 ) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("open_gazette_prefs", Context.MODE_PRIVATE) }
     val file = remember(saved.localPath) { File(saved.localPath) }
     val handleResult = remember(file) { runCatching { PdfHandle(file) } }
     val handle = handleResult.getOrNull()
     val totalPages = handle?.pageCount ?: 0
+    val scope = rememberCoroutineScope()
+
+    var scrollMode by remember { mutableStateOf(prefs.getBoolean("pdf_scroll_mode", true)) }
     var pageIndex by remember(file) { mutableIntStateOf(0) }
-    var zoom by remember(pageIndex) { mutableFloatStateOf(1f) }
-    var pan by remember(pageIndex) { mutableStateOf(Offset.Zero) }
+    var isSliding by remember { mutableStateOf(false) }
+    var scrollZoom by remember(file) { mutableFloatStateOf(1f) }
+    var pageZoom by remember(pageIndex) { mutableFloatStateOf(1f) }
+    var pagePan by remember(pageIndex) { mutableStateOf(Offset.Zero) }
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = pageIndex)
+
+    val setScrollMode: (Boolean) -> Unit = { next ->
+        scrollMode = next
+        prefs.edit().putBoolean("pdf_scroll_mode", next).apply()
+    }
+
+    LaunchedEffect(listState, scrollMode, totalPages) {
+        if (scrollMode && totalPages > 0) {
+            listState.scrollToItem(pageIndex.coerceIn(0, totalPages - 1))
+            snapshotFlow { listState.firstVisibleItemIndex }
+                .collect { first ->
+                    if (!isSliding && first in 0 until totalPages) {
+                        pageIndex = first
+                    }
+                }
+        }
+    }
 
     DisposableEffect(handle) {
         onDispose { handle?.close() }
-    }
-
-    val bitmap by produceState<Bitmap?>(initialValue = null, handle, pageIndex) {
-        value = withContext(Dispatchers.IO) { handle?.renderPage(pageIndex) }
     }
 
     Scaffold(
@@ -363,8 +480,20 @@ fun PdfReaderScreen(
                 Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        FilterChip(
+                            selected = scrollMode,
+                            onClick = { setScrollMode(true) },
+                            label = { Text("Scroll") }
+                        )
+                        FilterChip(
+                            selected = !scrollMode,
+                            onClick = { setScrollMode(false) },
+                            label = { Text("Page") }
+                        )
+                        Spacer(Modifier.width(4.dp))
                         PdfMode.entries.forEach { option ->
                             FilterChip(
                                 selected = mode == option,
@@ -380,14 +509,33 @@ fun PdfReaderScreen(
                         ) {
                             IconButton(
                                 enabled = pageIndex > 0,
-                                onClick = { pageIndex-- }
+                                onClick = {
+                                    val target = (pageIndex - 1).coerceAtLeast(0)
+                                    pageIndex = target
+                                    if (scrollMode) {
+                                        scope.launch { listState.animateScrollToItem(target) }
+                                    }
+                                }
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Previous")
                             }
                             if (totalPages > 1) {
                                 Slider(
-                                    value = pageIndex.toFloat(),
-                                    onValueChange = { pageIndex = it.toInt() },
+                                    value = pageIndex.coerceIn(0, totalPages - 1).toFloat(),
+                                    onValueChange = {
+                                        isSliding = true
+                                        pageIndex = it.toInt()
+                                    },
+                                    onValueChangeFinished = {
+                                        if (scrollMode) {
+                                            scope.launch {
+                                                listState.scrollToItem(pageIndex.coerceIn(0, totalPages - 1))
+                                                isSliding = false
+                                            }
+                                        } else {
+                                            isSliding = false
+                                        }
+                                    },
                                     valueRange = 0f..(totalPages - 1).toFloat(),
                                     modifier = Modifier.weight(1f)
                                 )
@@ -401,7 +549,13 @@ fun PdfReaderScreen(
                             )
                             IconButton(
                                 enabled = pageIndex < totalPages - 1,
-                                onClick = { pageIndex++ }
+                                onClick = {
+                                    val target = (pageIndex + 1).coerceAtMost(totalPages - 1)
+                                    pageIndex = target
+                                    if (scrollMode) {
+                                        scope.launch { listState.animateScrollToItem(target) }
+                                    }
+                                }
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Next")
                             }
@@ -411,42 +565,104 @@ fun PdfReaderScreen(
             }
         }
     ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .background(pdfBackdrop(mode))
-                .clipToBounds()
-                .pointerInput(pageIndex) {
-                    detectTransformGestures { _, gesturePan, gestureZoom, _ ->
-                        val nextZoom = (zoom * gestureZoom).coerceIn(1f, 4f)
-                        zoom = nextZoom
-                        pan = if (nextZoom > 1f) pan + gesturePan else Offset.Zero
-                    }
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            when {
-                handle == null -> Text(
+        if (handle == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .background(pdfBackdrop(mode)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
                     "Could not open PDF: ${handleResult.exceptionOrNull()?.message ?: "unknown error"}",
                     modifier = Modifier.padding(16.dp),
                     color = MaterialTheme.colorScheme.error
                 )
-                bitmap == null -> CircularProgressIndicator()
-                else -> Image(
-                    bitmap = bitmap!!.asImageBitmap(),
-                    contentDescription = "Page ${pageIndex + 1}",
-                    contentScale = ContentScale.Fit,
-                    colorFilter = pdfColorFilter(mode),
+            }
+        } else if (scrollMode) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .background(pdfBackdrop(mode))
+                    .clipToBounds()
+            ) {
+                val viewportWidth = maxWidth
+                val hScroll = rememberScrollState()
+                LaunchedEffect(scrollZoom) {
+                    if (scrollZoom <= 1.01f) hScroll.scrollTo(0)
+                }
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer(
-                            scaleX = zoom,
-                            scaleY = zoom,
-                            translationX = pan.x,
-                            translationY = pan.y
-                        )
-                )
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    if (event.changes.count { it.pressed } >= 2) {
+                                        val zoomChange = event.calculateZoom()
+                                        if (zoomChange != 1f) {
+                                            scrollZoom = (scrollZoom * zoomChange).coerceIn(1f, 3.5f)
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        }
+                        .horizontalScroll(hScroll, enabled = scrollZoom > 1.01f)
+                ) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .width(viewportWidth * scrollZoom),
+                        contentPadding = PaddingValues(vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(count = totalPages, key = { it }) { index ->
+                            PdfScrollPage(handle = handle, index = index, mode = mode)
+                        }
+                    }
+                }
+            }
+        } else {
+            val bitmap by produceState<Bitmap?>(initialValue = null, handle, pageIndex) {
+                value = withContext(Dispatchers.IO) { handle.renderPage(pageIndex) }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .background(pdfBackdrop(mode))
+                    .clipToBounds()
+                    .pointerInput(pageIndex) {
+                        detectTransformGestures { _, gesturePan, gestureZoom, _ ->
+                            val nextZoom = (pageZoom * gestureZoom).coerceIn(1f, 4f)
+                            pageZoom = nextZoom
+                            pagePan = if (nextZoom > 1f) pagePan + gesturePan else Offset.Zero
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                if (bitmap == null) {
+                    CircularProgressIndicator()
+                } else {
+                    Image(
+                        bitmap = bitmap!!.asImageBitmap(),
+                        contentDescription = "Page ${pageIndex + 1}",
+                        contentScale = ContentScale.Fit,
+                        colorFilter = pdfColorFilter(mode),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = pageZoom,
+                                scaleY = pageZoom,
+                                translationX = pagePan.x,
+                                translationY = pagePan.y
+                            )
+                    )
+                }
             }
         }
     }
