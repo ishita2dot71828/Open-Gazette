@@ -29,7 +29,10 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun OpenGazetteApp() {
     val context = LocalContext.current
-    val colors = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    val store = remember { SettingsStore(context) }
+    var settings by remember { mutableStateOf(store.load()) }
+
+    val colors = if (settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         dynamicDarkColorScheme(context)
     } else {
         darkColorScheme()
@@ -60,10 +63,23 @@ fun OpenGazetteApp() {
             }
         ) { padding ->
             Box(
-                modifier = Modifier.fillMaxSize().padding(padding),
-                contentAlignment = Alignment.Center
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
             ) {
-                Text("${tabs[selected].first} — ready for sources")
+                if (selected == 3) {
+                    SettingsScreen(
+                        settings = settings,
+                        onUpdate = { updated ->
+                            settings = updated
+                            store.save(updated)
+                        }
+                    )
+                } else {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("${tabs[selected].first} — ready for sources")
+                    }
+                }
             }
         }
     }
