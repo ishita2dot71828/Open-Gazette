@@ -13,6 +13,11 @@ import java.util.concurrent.TimeUnit
 
 enum class DocFormat { PDF, TEXT }
 
+enum class BrowseSort(val label: String) {
+    LATEST("Latest"),
+    POPULAR("Popular")
+}
+
 data class DocItem(
     val id: String,
     val sourceId: String,
@@ -29,6 +34,11 @@ interface GovExtension {
     val domain: String
     val summary: String
     val live: Boolean get() = false
+    suspend fun browse(
+        page: Int = 1,
+        sort: BrowseSort = BrowseSort.LATEST,
+        apiKey: String = ""
+    ): List<DocItem> = emptyList()
     suspend fun search(query: String, apiKey: String = ""): List<DocItem> = emptyList()
 }
 
@@ -50,6 +60,14 @@ object HttpProvider {
     }
 }
 
+private fun JSONObject.optFirstString(key: String): String {
+    return when (val v = opt(key)) {
+        is JSONArray -> v.optString(0)
+        is String -> v
+        else -> ""
+    }
+}
+
 class DliExtension : GovExtension {
     override val id = "dli"
     override val name = "Digital Library of India"
@@ -57,16 +75,26 @@ class DliExtension : GovExtension {
     override val summary = "Indian public library scans, gazettes, and books"
     override val live = true
 
-    override suspend fun search(query: String, apiKey: String): List<DocItem> =
+    override suspend fun browse(page: Int, sort: BrowseSort, apiKey: String): List<DocItem> {
+        val sortExpr = if (sort == BrowseSort.POPULAR) "downloads desc" else "addeddate desc"
+        return fetchDocs("collection:digitallibraryindia", sortExpr, page)
+    }
+
+    override suspend fun search(query: String, apiKey: String): List<DocItem> {
+        return fetchDocs("collection:digitallibraryindia AND ($query)", "downloads desc", 1)
+    }
+
+    private suspend fun fetchDocs(q: String, sortExpr: String, page: Int): List<DocItem> =
         withContext(Dispatchers.IO) {
             val url = "https://archive.org/advancedsearch.php".toHttpUrl().newBuilder()
-                .addQueryParameter("q", "collection:digitallibraryindia AND ($query)")
+                .addQueryParameter("q", q)
+                .addQueryParameter("sort[]", sortExpr)
                 .addQueryParameter("fl[]", "identifier")
                 .addQueryParameter("fl[]", "title")
                 .addQueryParameter("fl[]", "creator")
                 .addQueryParameter("fl[]", "date")
                 .addQueryParameter("rows", "20")
-                .addQueryParameter("page", "1")
+                .addQueryParameter("page", page.coerceAtLeast(1).toString())
                 .addQueryParameter("output", "json")
                 .build()
 
@@ -77,22 +105,19 @@ class DliExtension : GovExtension {
             List(docs.length()) { i ->
                 val obj = docs.getJSONObject(i)
                 val identifier = obj.optString("identifier")
-                val creator = when (val c = obj.opt("creator")) {
-                    is JSONArray -> c.optString(0)
-                    is String -> c
-                    else -> ""
-                }
+                val creator = obj.optFirstString("creator")
+                val title = obj.optFirstString("title").ifBlank { identifier }
                 val date = obj.optString("date").take(10)
                 DocItem(
                     id = identifier,
                     sourceId = id,
                     sourceName = name,
-                    title = obj.optString("title", identifier),
+                    title = title,
                     subtitle = listOf(creator, date).filter { it.isNotBlank() }.joinToString(" • "),
                     detailUrl = "https://archive.org/metadata/$identifier",
                     format = DocFormat.PDF
                 )
-            }
+            }.distinctBy { it.id }
         }
 }
 
@@ -103,6 +128,23 @@ class IndiaCodeExtension : GovExtension {
     override val summary = "Central and state acts and subordinate legislation"
     override val live = true
 
+    override suspend fun browse(page: Int, sort: BrowseSort, apiKey: String): List<DocItem> =
+        withContext(Dispatchers.IO) {
+            val base = "https://www.indiacode.nic.in"
+            val offset = ((page.coerceAtLeast(1) - 1) * 20).toString()
+            val builder = "$base/handle/123456789/1362/browse".toHttpUrl().newBuilder()
+                .addQueryParameter("rpp", "20")
+                .addQueryParameter("offset", offset)
+            if (sort == BrowseSort.POPULAR) {
+                builder.addQueryParameter("type", "title")
+                    .addQueryParameter("order", "ASC")
+            } else {
+                builder.addQueryParameter("type", "dateissued")
+                    .addQueryParameter("order", "DESC")
+            }
+            parseRows(HttpProvider.getText(builder.build().toString()), base)
+        }
+
     override suspend fun search(query: String, apiKey: String): List<DocItem> =
         withContext(Dispatchers.IO) {
             val base = "https://www.indiacode.nic.in"
@@ -110,23 +152,44 @@ class IndiaCodeExtension : GovExtension {
                 .addQueryParameter("query", query)
                 .addQueryParameter("rpp", "20")
                 .build()
-
-            val doc = Jsoup.parse(HttpProvider.getText(url.toString()), base)
-            doc.select("table.table tbody tr").mapNotNull { row ->
-                val cols = row.select("td")
-                if (cols.size < 4) return@mapNotNull null
-                val link = cols[3].selectFirst("a")?.absUrl("href") ?: return@mapNotNull null
-                DocItem(
-                    id = link.substringAfterLast("/"),
-                    sourceId = id,
-                    sourceName = name,
-                    title = cols[2].text().trim(),
-                    subtitle = "${cols[1].text().trim()} • ${cols[0].text().trim()}",
-                    detailUrl = link,
-                    format = DocFormat.PDF
-                )
-            }
+            parseRows(HttpProvider.getText(url.toString()), base)
         }
+
+    private fun parseRows(html: String, base: String): List<DocItem> {
+        val doc = Jsoup.parse(html, base)
+        return doc.select("table.table tbody tr").mapNotNull { row ->
+            val cols = row.select("td")
+            val linkEl = if (cols.size >= 4) {
+                cols[3].selectFirst("a[href]") ?: row.selectFirst("a[href*=/handle/]")
+            } else {
+                row.selectFirst("a[href*=/handle/]")
+            } ?: return@mapNotNull null
+
+            val link = linkEl.absUrl("href")
+            if (link.isBlank()) return@mapNotNull null
+            val title = if (cols.size >= 3 && cols[2].text().isNotBlank()) {
+                cols[2].text().trim()
+            } else {
+                linkEl.text().trim()
+            }
+            val subtitle = if (cols.size >= 2) {
+                listOf(cols[1].text().trim(), cols[0].text().trim())
+                    .filter { it.isNotBlank() }
+                    .joinToString(" • ")
+            } else {
+                ""
+            }
+            DocItem(
+                id = link.substringAfterLast("/").ifBlank { title.hashCode().toString() },
+                sourceId = id,
+                sourceName = name,
+                title = title,
+                subtitle = subtitle,
+                detailUrl = link,
+                format = DocFormat.PDF
+            )
+        }.distinctBy { it.id }
+    }
 }
 
 class PendingExtension(
