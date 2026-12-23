@@ -11,6 +11,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.Jsoup
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -290,6 +291,201 @@ class IndiaCodeExtension : GovExtension {
     }
 }
 
+class EGazetteExtension : GovExtension {
+    override val id = "egazette"
+    override val name = "eGazette of India"
+    override val domain = "egazette.gov.in"
+    override val summary = "Central Extraordinary & Weekly notifications"
+    override val live = true
+
+    private val homeUrl = "https://egazette.gov.in/"
+    private val gazetteIdRegex = Regex("CG-[A-Z]{2}-[EW]-(\\d{2})(\\d{2})(\\d{4})-(\\d{5,7})")
+    private val sizeRegex = Regex("\\d+(?:\\.\\d+)?\\s*[KMG]?B", RegexOption.IGNORE_CASE)
+    private val dateRegex = Regex("\\d{2}-[A-Za-z]{3}-\\d{4}")
+
+    override suspend fun browse(page: Int, sort: BrowseSort, apiKey: String): List<DocItem> =
+        withContext(Dispatchers.IO) {
+            val sortExpr = if (sort == BrowseSort.POPULAR) "downloads desc" else "addeddate desc"
+            if (page == 1 && sort == BrowseSort.LATEST) {
+                val liveResult = runCatching { fetchHomepageGazettes() }
+                val archiveResult = runCatching {
+                    fetchArchive("collection:gazetteofindia AND identifier:in.gazette.central*", sortExpr, 1)
+                        .ifEmpty { fetchArchive("collection:gazetteofindia", sortExpr, 1) }
+                }
+                val liveItems = liveResult.getOrDefault(emptyList())
+                val archiveItems = archiveResult.getOrDefault(emptyList())
+                if (liveItems.isEmpty() && archiveItems.isEmpty()) {
+                    val err = liveResult.exceptionOrNull() ?: archiveResult.exceptionOrNull()
+                    if (err != null) throw err
+                }
+                val seenNumIds = liveItems.map { it.id }.toSet()
+                return@withContext (liveItems + archiveItems.filterNot {
+                    it.id.substringAfterLast(".") in seenNumIds
+                }).distinctBy { it.id }
+            }
+
+            fetchArchive("collection:gazetteofindia AND identifier:in.gazette.central*", sortExpr, page)
+                .ifEmpty { fetchArchive("collection:gazetteofindia", sortExpr, page) }
+        }
+
+    override suspend fun search(query: String, apiKey: String): List<DocItem> =
+        withContext(Dispatchers.IO) {
+            val trimmed = query.trim()
+            val centralHits = fetchArchive(
+                "collection:gazetteofindia AND identifier:in.gazette.central* AND ($trimmed)",
+                "addeddate desc",
+                1
+            )
+            val archiveHits = centralHits.ifEmpty {
+                fetchArchive("collection:gazetteofindia AND ($trimmed)", "addeddate desc", 1)
+            }
+            val liveHits = runCatching { fetchHomepageGazettes() }
+                .getOrDefault(emptyList())
+                .filter {
+                    it.title.contains(trimmed, ignoreCase = true) ||
+                        it.subtitle.contains(trimmed, ignoreCase = true)
+                }
+            val seenNumIds = liveHits.map { it.id }.toSet()
+            (liveHits + archiveHits.filterNot {
+                it.id.substringAfterLast(".") in seenNumIds
+            }).distinctBy { it.id }
+        }
+
+    private fun fetchHomepageGazettes(): List<DocItem> {
+        val html = HttpProvider.getText(homeUrl)
+        val doc = Jsoup.parse(html, homeUrl)
+        val fromRows = doc.select("tr")
+            .filter { row ->
+                row.select("tr").size <= 1 && gazetteIdRegex.containsMatchIn(row.text())
+            }
+            .mapNotNull { row ->
+                val match = gazetteIdRegex.find(row.text()) ?: return@mapNotNull null
+                val cells = row.select("> td")
+                    .map { it.text().trim() }
+                    .filter { it.isNotBlank() }
+                    .ifEmpty { row.select("td").map { it.text().trim() }.filter { it.isNotBlank() } }
+                buildLiveItem(match, cells)
+            }
+
+        val parsed = if (fromRows.isNotEmpty()) {
+            fromRows
+        } else {
+            gazetteIdRegex.findAll(doc.body()?.text().orEmpty())
+                .map { match -> buildLiveItem(match, emptyList()) }
+                .toList()
+        }
+        return parsed.distinctBy { it.id }
+    }
+
+    private fun buildLiveItem(match: MatchResult, cells: List<String>): DocItem {
+        val gazetteId = match.value
+        val dd = match.groupValues[1]
+        val mm = match.groupValues[2]
+        val year = match.groupValues[3]
+        val numId = match.groupValues[4]
+        val kind = if (gazetteId.contains("-W-")) "Weekly" else "Extraordinary"
+
+        val sizeText = cells.firstOrNull { sizeRegex.matches(it) }
+        val cleanParts = cells.filterNot { cell ->
+            cell.contains(gazetteId) ||
+                cell.equals("Download", ignoreCase = true) ||
+                cell.equals("View", ignoreCase = true) ||
+                sizeRegex.matches(cell) ||
+                dateRegex.matches(cell) ||
+                cell.startsWith("This Gazette may contain", ignoreCase = true)
+        }.distinct()
+
+        val title = when {
+            cleanParts.size >= 2 -> cleanParts.maxByOrNull { it.length }.orEmpty()
+            cleanParts.size == 1 -> cleanParts[0]
+            else -> "$kind Gazette ($dd-$mm-$year)"
+        }
+        val extra = cleanParts.filterNot { it == title }.firstOrNull()
+        val subtitle = listOfNotNull(
+            "Live • $kind",
+            extra,
+            "$dd-$mm-$year",
+            gazetteId,
+            sizeText
+        ).distinct().joinToString(" • ")
+
+        return DocItem(
+            id = numId,
+            sourceId = id,
+            sourceName = name,
+            title = title,
+            subtitle = subtitle,
+            detailUrl = "https://egazette.gov.in/WriteReadData/$year/$numId.pdf",
+            format = DocFormat.PDF
+        )
+    }
+
+    private fun fetchArchive(q: String, sortExpr: String, page: Int): List<DocItem> {
+        val url = "https://archive.org/advancedsearch.php".toHttpUrl().newBuilder()
+            .addQueryParameter("q", q)
+            .addQueryParameter("sort[]", sortExpr)
+            .addQueryParameter("fl[]", "identifier")
+            .addQueryParameter("fl[]", "title")
+            .addQueryParameter("fl[]", "creator")
+            .addQueryParameter("fl[]", "date")
+            .addQueryParameter("fl[]", "description")
+            .addQueryParameter("rows", "20")
+            .addQueryParameter("page", page.coerceAtLeast(1).toString())
+            .addQueryParameter("output", "json")
+            .build()
+
+        val docs = HttpProvider.getJson(url.toString())
+            .optJSONObject("response")
+            ?.optJSONArray("docs")
+            ?: return emptyList()
+
+        return List(docs.length()) { i ->
+            val obj = docs.getJSONObject(i)
+            val identifier = obj.optString("identifier")
+            val baseTitle = obj.optFirstString("title").ifBlank { identifier }
+            val date = obj.optString("date").take(10)
+            val cleanDesc = obj.optFirstString("description")
+                .replace(Regex("(?i)<br\\s*/?>"), "\n")
+                .replace(Regex("<[^>]+>"), " ")
+
+            val ministry = extractField(cleanDesc, "Ministry")
+            val subject = extractField(cleanDesc, "Subject")
+            val gazetteNo = extractField(cleanDesc, "Gazette ID")
+
+            val title = subject ?: baseTitle
+            val subtitle = listOfNotNull(
+                ministry,
+                date.ifBlank { null },
+                gazetteNo ?: baseTitle.takeIf { it != title }
+            ).joinToString(" • ")
+
+            DocItem(
+                id = identifier,
+                sourceId = id,
+                sourceName = name,
+                title = title,
+                subtitle = subtitle,
+                detailUrl = "https://archive.org/metadata/$identifier",
+                format = DocFormat.PDF
+            )
+        }.distinctBy { it.id }
+    }
+
+    private fun extractField(text: String, field: String): String? {
+        return Regex("(?im)^\\s*${Regex.escape(field)}\\s*:\\s*(.+)$")
+            .find(text)
+            ?.groupValues
+            ?.get(1)
+            ?.trim()
+            ?.takeIf {
+                it.isNotBlank() &&
+                    !it.equals("Not Applicable", ignoreCase = true) &&
+                    !it.equals("NOT available", ignoreCase = true) &&
+                    !it.startsWith("This Gazette may contain", ignoreCase = true)
+            }
+    }
+}
+
 class PendingExtension(
     override val id: String,
     override val name: String,
@@ -301,7 +497,7 @@ object ExtensionCatalog {
     val all: List<GovExtension> = listOf(
         DliExtension(),
         IndiaCodeExtension(),
-        PendingExtension("egazette", "eGazette of India", "egazette.gov.in", "Notifications, bills, acts, statutory orders"),
+        EGazetteExtension(),
         PendingExtension("sansad", "Sansad Digital Library", "elibrary.sansad.in", "Parliamentary debates, committee reports, bills"),
         PendingExtension("ogd", "Open Government Data", "data.gov.in", "Survey datasets, statistics, sector reports"),
         PendingExtension("niti", "NITI Aayog", "niti.gov.in", "Policy papers, analytical surveys, sector studies"),
