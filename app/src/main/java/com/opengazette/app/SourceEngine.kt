@@ -420,6 +420,9 @@ class EGazetteExtension : GovExtension {
         )
     }
 
+    private val archiveFieldNames =
+        "Date|Ministry|Department|Subject|Office|Gazette Source|Gazette ID|Issue ID"
+
     private fun fetchArchive(q: String, sortExpr: String, page: Int): List<DocItem> {
         val url = "https://archive.org/advancedsearch.php".toHttpUrl().newBuilder()
             .addQueryParameter("q", q)
@@ -443,21 +446,38 @@ class EGazetteExtension : GovExtension {
             val obj = docs.getJSONObject(i)
             val identifier = obj.optString("identifier")
             val baseTitle = obj.optFirstString("title").ifBlank { identifier }
+            val creator = obj.optFirstString("creator")
             val date = obj.optString("date").take(10)
-            val cleanDesc = obj.optFirstString("description")
-                .replace(Regex("(?i)<br\\s*/?>"), "\n")
-                .replace(Regex("<[^>]+>"), " ")
 
-            val ministry = extractField(cleanDesc, "Ministry")
-            val subject = extractField(cleanDesc, "Subject")
-            val gazetteNo = extractField(cleanDesc, "Gazette ID")
+            val rawDesc = when (val v = obj.opt("description")) {
+                is JSONArray -> List(v.length()) { j -> v.optString(j) }.joinToString(" ")
+                is String -> v
+                else -> ""
+            }
+            val flatDesc = Jsoup.parse(rawDesc.replace(Regex("(?i)<br\\s*/?>"), " "))
+                .text()
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .replace(Regex("(?i)\\s+(?=(?:$archiveFieldNames)\\s*:)"), "\n")
+
+            val ministry = extractField(flatDesc, "Ministry")
+                ?: creator.takeIf { it.isNotBlank() }
+            val department = extractField(flatDesc, "Department")
+            val office = extractField(flatDesc, "Office")
+            val subject = extractField(flatDesc, "Subject")
+            val gazetteNo = extractField(flatDesc, "Gazette ID")
+                ?: extractField(flatDesc, "Issue ID")
+                ?: identifier.substringAfterLast(".").takeIf { it != identifier }
+                ?: identifier
 
             val title = subject ?: baseTitle
             val subtitle = listOfNotNull(
                 ministry,
+                department?.takeIf { !it.equals(ministry, ignoreCase = true) },
+                office?.takeIf { !it.equals(department, ignoreCase = true) },
                 date.ifBlank { null },
-                gazetteNo ?: baseTitle.takeIf { it != title }
-            ).joinToString(" • ")
+                gazetteNo
+            ).distinct().joinToString(" • ")
 
             DocItem(
                 id = identifier,
@@ -472,18 +492,20 @@ class EGazetteExtension : GovExtension {
     }
 
     private fun extractField(text: String, field: String): String? {
-        return Regex("(?im)^\\s*${Regex.escape(field)}\\s*:\\s*(.+)$")
+        return Regex("(?im)^${Regex.escape(field)}\\s*:\\s*(.+)$")
             .find(text)
             ?.groupValues
             ?.get(1)
             ?.trim()
             ?.takeIf {
                 it.isNotBlank() &&
+                    !it.equals("URL", ignoreCase = true) &&
                     !it.equals("Not Applicable", ignoreCase = true) &&
                     !it.equals("NOT available", ignoreCase = true) &&
                     !it.startsWith("This Gazette may contain", ignoreCase = true)
             }
     }
+
 }
 
 class PendingExtension(
