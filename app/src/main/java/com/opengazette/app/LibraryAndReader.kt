@@ -1,6 +1,7 @@
 package com.opengazette.app
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
@@ -17,6 +18,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -39,6 +41,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +51,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.io.File
+import kotlin.math.roundToInt
 
 data class SavedDoc(
     val doc: DocItem,
@@ -64,23 +68,28 @@ class LibraryStore(context: Context) {
     fun list(): List<SavedDoc> {
         val raw = prefs.getString("saved_docs", "[]") ?: "[]"
         val arr = runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
-        return List(arr.length()) { i ->
-            val obj = arr.getJSONObject(i)
-            val format = runCatching { DocFormat.valueOf(obj.optString("format", "PDF")) }
-                .getOrDefault(DocFormat.PDF)
-            SavedDoc(
-                doc = DocItem(
-                    id = obj.getString("id"),
-                    sourceId = obj.getString("sourceId"),
-                    sourceName = obj.getString("sourceName"),
-                    title = obj.getString("title"),
-                    subtitle = obj.optString("subtitle"),
-                    detailUrl = obj.getString("detailUrl"),
-                    format = format
-                ),
-                localPath = obj.getString("localPath"),
-                savedAt = obj.optLong("savedAt", 0L)
-            )
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val parsed = runCatching {
+                    val obj = arr.getJSONObject(i)
+                    val format = runCatching { DocFormat.valueOf(obj.optString("format", "PDF")) }
+                        .getOrDefault(DocFormat.PDF)
+                    SavedDoc(
+                        doc = DocItem(
+                            id = obj.getString("id"),
+                            sourceId = obj.getString("sourceId"),
+                            sourceName = obj.getString("sourceName"),
+                            title = obj.getString("title"),
+                            subtitle = obj.optString("subtitle"),
+                            detailUrl = obj.getString("detailUrl"),
+                            format = format
+                        ),
+                        localPath = obj.getString("localPath"),
+                        savedAt = obj.optLong("savedAt", 0L)
+                    )
+                }.getOrNull()
+                if (parsed != null) add(parsed)
+            }
         }.sortedByDescending { it.savedAt }
     }
 
@@ -119,7 +128,67 @@ class LibraryStore(context: Context) {
     }
 }
 
+private sealed class AssetTarget {
+    data class Download(val url: String, val ext: String, val isPdf: Boolean) : AssetTarget()
+    data class Text(val content: String) : AssetTarget()
+}
+
+private fun readLimitedUtf8(file: File, maxBytes: Int): Pair<String, Boolean> {
+    val len = file.length()
+    val bytesToRead = minOf(len, maxBytes.toLong()).toInt().coerceAtLeast(0)
+    val buf = ByteArray(bytesToRead)
+    val read = file.inputStream().use { input ->
+        var offset = 0
+        while (offset < bytesToRead) {
+            val n = input.read(buf, offset, bytesToRead - offset)
+            if (n <= 0) break
+            offset += n
+        }
+        offset
+    }
+    return String(buf, 0, read, Charsets.UTF_8) to (len > maxBytes.toLong())
+}
+
+private fun externalWebUrl(doc: DocItem): String? = when {
+    doc.sourceId == "dli" || doc.detailUrl.startsWith("https://archive.org/metadata/") ->
+        "https://archive.org/details/${doc.id}"
+    doc.sourceId == "egazette" && doc.detailUrl.startsWith("http") ->
+        doc.detailUrl
+    doc.sourceId == "indiacode" ->
+        "https://indiacode.gov.in/"
+    doc.detailUrl.startsWith("http") ->
+        doc.detailUrl
+    else -> null
+}
+
+private fun extractFirstLabeledUrl(text: String, label: String): String? {
+    return Regex("(?im)^${Regex.escape(label)}:\\s*(https?://\\S+)$")
+        .find(text.take(4000))
+        ?.groupValues
+        ?.get(1)
+        ?.trim()
+}
+
+private fun openExternalUrl(context: Context, url: String) {
+    runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    }
+}
+
 object DocDownloader {
+    private val readableExts = setOf("txt", "html", "htm", "xml", "csv")
+    private val archiveIgnoredXml = setOf(
+        "_meta.xml", "_files.xml", "_marc.xml", "_scandata.xml", "_djvu.xml", "_abbyy.xml"
+    )
+    private val externalBinaryExts = setOf(
+        "doc", "docx", "rtf", "odt", "xls", "xlsx", "ppt", "pptx", "epub", "djvu", "zip"
+    )
+    private val indiaCodeHttpRegex =
+        Regex("^http://(www\\.)?indiacode\\.gov\\.in", RegexOption.IGNORE_CASE)
+
     suspend fun fetchAndSave(
         context: Context,
         library: LibraryStore,
@@ -127,138 +196,316 @@ object DocDownloader {
     ): SavedDoc = withContext(Dispatchers.IO) {
         val dir = File(context.filesDir, "offline_docs").apply { mkdirs() }
         val safeId = doc.id.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val ext = if (doc.format == DocFormat.PDF) "pdf" else "txt"
-        val target = File(dir, "${doc.sourceId}_$safeId.$ext")
+        val pdfTarget = File(dir, "${doc.sourceId}_$safeId.pdf")
+        val txtTarget = File(dir, "${doc.sourceId}_$safeId.txt")
 
-        if (!target.exists() || target.length() == 0L) {
-            val temp = File(dir, "${target.name}.tmp")
-            try {
-                if (doc.sourceId == "indiacode" && doc.format == DocFormat.TEXT) {
-                    temp.writeText(resolveIndiaCodeText(doc), Charsets.UTF_8)
-                } else {
-                                        val downloadUrl = when (doc.sourceId) {
-                        "dli" -> resolveDliPdf(doc)
-                        "indiacode" -> resolveIndiaCodePdf(doc)
-                        "egazette" -> resolveEGazettePdf(doc)
-                        else -> error("Downloader not ready for ${doc.sourceName}")
-                    }
-                    val referer = if (doc.sourceId == "egazette" && doc.detailUrl.contains("egazette.gov.in")) {
-                        "https://egazette.gov.in/"
+        if (doc.format == DocFormat.PDF && pdfTarget.exists() && pdfTarget.length() > 0L) {
+            return@withContext library.save(doc, pdfTarget.absolutePath)
+        }
+        if (txtTarget.exists() && txtTarget.length() > 0L) {
+            return@withContext library.save(doc.copy(format = DocFormat.TEXT), txtTarget.absolutePath)
+        }
+
+        val temp = File(dir, "${doc.sourceId}_$safeId.tmp")
+        try {
+            val resolved = when {
+                doc.sourceId == "indiacode" && doc.format == DocFormat.TEXT -> {
+                    val item = HttpProvider.getJson(doc.detailUrl)
+                    AssetTarget.Text(buildIndiaCodeText(doc, item))
+                }
+                doc.sourceId == "indiacode" -> resolveIndiaCodeAsset(doc)
+                doc.sourceId == "dli" -> resolveArchiveAsset(doc)
+                doc.sourceId == "egazette" -> {
+                    if (doc.detailUrl.startsWith("https://archive.org/metadata/")) {
+                        resolveArchiveAsset(doc)
                     } else {
-                        doc.detailUrl
-                    }
-                    val req = HttpProvider.buildRequest(downloadUrl, referer = referer)
-
-                    HttpProvider.client.newCall(req).execute().use { res ->
-                        if (!res.isSuccessful) error("Download failed (HTTP ${res.code} from ${req.url.host})")
-                        val body = res.body ?: error("Empty response")
-                        body.byteStream().use { input ->
-                            temp.outputStream().use { output -> input.copyTo(output) }
-                        }
-                    }
-                    if (doc.format == DocFormat.PDF) {
-                        val header = ByteArray(4)
-                        val count = temp.inputStream().use { it.read(header) }
-                        if (count < 4 || String(header) != "%PDF") {
-                            error("Source returned a webpage instead of a PDF")
-                        }
+                        AssetTarget.Download(doc.detailUrl, "pdf", isPdf = true)
                     }
                 }
-                if (target.exists()) target.delete()
-                if (!temp.renameTo(target)) {
-                    temp.copyTo(target, overwrite = true)
-                    temp.delete()
-                }
-            } catch (e: Exception) {
-                temp.delete()
-                throw e
+                else -> error("Downloader not ready for ${doc.sourceName}")
             }
+
+            when (resolved) {
+                is AssetTarget.Text -> {
+                    temp.writeText(resolved.content, Charsets.UTF_8)
+                    moveIntoPlace(temp, txtTarget)
+                    library.save(doc.copy(format = DocFormat.TEXT), txtTarget.absolutePath)
+                }
+                is AssetTarget.Download -> {
+                    val referer = when {
+                        doc.sourceId == "dli" || doc.detailUrl.startsWith("https://archive.org/metadata/") ->
+                            "https://archive.org/details/${doc.id}"
+                        doc.sourceId == "egazette" ->
+                            "https://egazette.gov.in/"
+                        else -> doc.detailUrl
+                    }
+                    val contentType = downloadToFile(resolved.url, referer, temp)
+                    if (resolved.isPdf) {
+                        if (containsPdfHeader(temp)) {
+                            moveIntoPlace(temp, pdfTarget)
+                            library.save(doc.copy(format = DocFormat.PDF), pdfTarget.absolutePath)
+                        } else if (doc.sourceId == "indiacode") {
+                            temp.delete()
+                            val item = HttpProvider.getJson(doc.detailUrl)
+                            val fallbackText = buildIndiaCodeText(doc, item, externalUrl = resolved.url)
+                            temp.writeText(fallbackText, Charsets.UTF_8)
+                            moveIntoPlace(temp, txtTarget)
+                            library.save(doc.copy(format = DocFormat.TEXT), txtTarget.absolutePath)
+                        } else {
+                            val typeNote = contentType.ifBlank { "unknown" }
+                            error("Source returned a non-PDF response ($typeNote)")
+                        }
+                    } else {
+                        val (rawText, truncated) = readLimitedUtf8(temp, 2 * 1024 * 1024)
+                        val isMarkup = resolved.ext in setOf("html", "htm", "xml") ||
+                            contentType.contains("html", ignoreCase = true) ||
+                            contentType.contains("xml", ignoreCase = true)
+                        val clean = if (isMarkup) {
+                            htmlToReadableText(rawText)
+                        } else {
+                            rawText.replace("\r\n", "\n").trim()
+                        }
+                        val finalText = if (truncated) {
+                            "$clean\n\n[Truncated at 2 MB. Tap Web in the top bar for the full file.]"
+                        } else {
+                            clean
+                        }
+                        temp.writeText(finalText.ifBlank { "Empty text file." }, Charsets.UTF_8)
+                        moveIntoPlace(temp, txtTarget)
+                        library.save(doc.copy(format = DocFormat.TEXT), txtTarget.absolutePath)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            temp.delete()
+            throw e
         }
-        library.save(doc, target.absolutePath)
     }
 
-    private fun resolveDliPdf(doc: DocItem): String {
-        val meta = JSONObject(HttpProvider.getText(doc.detailUrl))
-        val files = meta.optJSONArray("files") ?: error("No files listed for this item")
+    private fun downloadToFile(url: String, referer: String, dest: File): String {
+        val req = HttpProvider.buildRequest(url, referer = referer)
+        HttpProvider.client.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) error("Download failed (HTTP ${res.code} from ${req.url.host})")
+            val body = res.body ?: error("Empty response")
+            body.byteStream().use { input ->
+                dest.outputStream().use { output -> input.copyTo(output) }
+            }
+            return res.header("Content-Type").orEmpty()
+        }
+    }
+
+    private fun moveIntoPlace(temp: File, target: File) {
+        if (target.exists()) target.delete()
+        if (!temp.renameTo(target)) {
+            temp.copyTo(target, overwrite = true)
+            temp.delete()
+        }
+    }
+
+    private fun containsPdfHeader(file: File): Boolean {
+        if (!file.exists() || file.length() < 5L) return false
+        val len = minOf(file.length(), 1024L).toInt()
+        val buf = ByteArray(len)
+        val count = file.inputStream().use { it.read(buf) }
+        if (count < 5) return false
+        return String(buf, 0, count, Charsets.ISO_8859_1).contains("%PDF-")
+    }
+
+    private fun resolveArchiveAsset(doc: DocItem): AssetTarget {
+        val meta = HttpProvider.getJson(doc.detailUrl)
+        val files = meta.optJSONArray("files") ?: return buildArchiveFallback(doc, meta, null)
+
+        data class PdfCandidate(val name: String, val score: Int, val size: Long)
+        val pdfCandidates = mutableListOf<PdfCandidate>()
+        var djvuTxt: String? = null
+        var plainTxt: String? = null
+        var htmlFile: String? = null
+        var xmlFile: String? = null
+        var binaryFile: String? = null
+
         for (i in 0 until files.length()) {
-            val name = files.getJSONObject(i).optString("name")
-            if (name.endsWith(".pdf", ignoreCase = true)) {
-                return "https://archive.org/download/${doc.id}/${Uri.encode(name, "/")}"
-            }
-        }
-        error("No PDF found in this Digital Library record")
-    }
-    private fun resolveEGazettePdf(doc: DocItem): String {
-        return if (doc.detailUrl.startsWith("https://archive.org/metadata/")) {
-            resolveDliPdf(doc)
-        } else {
-            doc.detailUrl
-        }
-    }
+            val f = files.optJSONObject(i) ?: continue
+            val name = f.optString("name")
+            if (name.isBlank()) continue
+            val lower = name.lowercase()
+            val format = f.optString("format")
+            val source = f.optString("source")
+            val size = f.optString("size").toLongOrNull() ?: 0L
 
-    private fun resolveIndiaCodePdf(doc: DocItem): String {
-        val bundlesUrl = doc.detailUrl.substringBefore("?").trimEnd('/') + "/bundles"
-        val bundles = HttpProvider.getJson(bundlesUrl)
-            .optJSONObject("_embedded")
-            ?.optJSONArray("bundles")
-            ?: error("No PDF attached to this India Code record yet")
-
-        val candidates = mutableListOf<JSONObject>()
-        for (i in 0 until bundles.length()) {
-            val b = bundles.getJSONObject(i)
-            val name = b.optString("name")
-            if (!name.equals("THUMBNAIL", ignoreCase = true) && !name.equals("LICENSE", ignoreCase = true)) {
-                candidates += b
-            }
-        }
-        candidates.sortBy { if (it.optString("name").equals("ORIGINAL", ignoreCase = true)) 0 else 1 }
-
-        for (bundle in candidates) {
-            val bitstreamsUrl = bundle.optJSONObject("_links")
-                ?.optJSONObject("bitstreams")
-                ?.optString("href")
-                .orEmpty()
-                .replaceFirst("http://indiacode.gov.in", "https://indiacode.gov.in")
-                .ifBlank {
-                    "https://indiacode.gov.in/server/api/core/bundles/${bundle.optString("uuid")}/bitstreams"
+            when {
+                lower.endsWith(".pdf") -> {
+                    var score = 0
+                    if (!lower.contains("_encrypted")) score += 100
+                    if (source.equals("original", ignoreCase = true)) score += 20
+                    if (format.contains("text pdf", ignoreCase = true)) score += 10
+                    if (!lower.endsWith("_meta.pdf")) score += 10
+                    pdfCandidates += PdfCandidate(name, score, size)
                 }
+                lower.endsWith("_djvu.txt") && djvuTxt == null -> djvuTxt = name
+                lower.endsWith(".txt") && !lower.endsWith("_meta.txt") && plainTxt == null -> plainTxt = name
+                (lower.endsWith(".html") || lower.endsWith(".htm")) && !lower.endsWith("_meta.html") && htmlFile == null ->
+                    htmlFile = name
+                lower.endsWith(".xml") && archiveIgnoredXml.none { lower.endsWith(it) } && xmlFile == null ->
+                    xmlFile = name
+                lower.substringAfterLast(".", "") in externalBinaryExts && binaryFile == null ->
+                    binaryFile = name
+            }
+        }
 
-            val bitstreams = runCatching {
-                HttpProvider.getJson(bitstreamsUrl)
-                    .optJSONObject("_embedded")
-                    ?.optJSONArray("bitstreams")
-            }.getOrNull() ?: continue
+        val bestPdf = pdfCandidates.maxWithOrNull(compareBy<PdfCandidate> { it.score }.thenBy { it.size })
+        if (bestPdf != null) {
+            return AssetTarget.Download(
+                url = "https://archive.org/download/${doc.id}/${Uri.encode(bestPdf.name, "/")}",
+                ext = "pdf",
+                isPdf = true
+            )
+        }
 
-            var fallbackUrl: String? = null
-            for (j in 0 until bitstreams.length()) {
-                val bs = bitstreams.getJSONObject(j)
-                val bsName = bs.optString("name")
-                val contentUrl = bs.optJSONObject("_links")
-                    ?.optJSONObject("content")
+        val textPick = djvuTxt ?: plainTxt ?: htmlFile ?: xmlFile
+        if (textPick != null) {
+            val ext = textPick.substringAfterLast(".", "txt").lowercase()
+            return AssetTarget.Download(
+                url = "https://archive.org/download/${doc.id}/${Uri.encode(textPick, "/")}",
+                ext = ext,
+                isPdf = false
+            )
+        }
+
+        return buildArchiveFallback(doc, meta, binaryFile)
+    }
+
+    private fun buildArchiveFallback(doc: DocItem, meta: JSONObject, binaryFile: String?): AssetTarget.Text {
+        val m = meta.optJSONObject("metadata")
+        val title = optFirst(m, "title").ifBlank { doc.title }
+        val creator = optFirst(m, "creator")
+        val date = optFirst(m, "date").take(10)
+        val rawDesc = when (val v = m?.opt("description")) {
+            is JSONArray -> List(v.length()) { j -> v.optString(j) }.joinToString("\n")
+            is String -> v
+            else -> ""
+        }
+        val detailsUrl = "https://archive.org/details/${doc.id}"
+        val downloadUrl = binaryFile?.let {
+            "https://archive.org/download/${doc.id}/${Uri.encode(it, "/")}"
+        }
+        val text = buildString {
+            appendLine(title)
+            val metaLine = listOf(creator, date).filter { it.isNotBlank() }.joinToString(" • ")
+            if (metaLine.isNotBlank()) appendLine(metaLine)
+            appendLine("Source: $detailsUrl")
+            if (!downloadUrl.isNullOrBlank()) appendLine("Download: $downloadUrl")
+            appendLine()
+            if (binaryFile != null) {
+                val ext = binaryFile.substringAfterLast(".", "").uppercase()
+                appendLine("No PDF or plain-text copy is available. Found $ext file: $binaryFile.")
+                appendLine("Tap Web in the top bar to open or download it in your browser.")
+            } else {
+                appendLine("No PDF or text file is listed for this Archive.org item.")
+                appendLine("Tap Web in the top bar to inspect the item page.")
+            }
+            if (rawDesc.isNotBlank()) {
+                appendLine()
+                appendLine(htmlToReadableText(rawDesc))
+            }
+        }
+        return AssetTarget.Text(text.trim())
+    }
+
+    private fun optFirst(obj: JSONObject?, key: String): String {
+        if (obj == null) return ""
+        return when (val v = obj.opt(key)) {
+            is JSONArray -> v.optString(0)
+            is String -> v
+            else -> ""
+        }
+    }
+
+    private fun resolveIndiaCodeAsset(doc: DocItem): AssetTarget {
+        val bundlesUrl = normalizeIndiaCodeUrl(doc.detailUrl).substringBefore("?").trimEnd('/') + "/bundles"
+        val bundles = runCatching {
+            HttpProvider.getJson(bundlesUrl)
+                .optJSONObject("_embedded")
+                ?.optJSONArray("bundles")
+        }.getOrNull()
+
+        var textFallback: AssetTarget.Download? = null
+        var externalUrl: String? = null
+
+        if (bundles != null) {
+            val candidates = buildList {
+                for (i in 0 until bundles.length()) {
+                    val b = bundles.optJSONObject(i) ?: continue
+                    val name = b.optString("name")
+                    if (!name.equals("THUMBNAIL", ignoreCase = true) &&
+                        !name.equals("LICENSE", ignoreCase = true)
+                    ) {
+                        add(b)
+                    }
+                }
+            }.sortedBy {
+                when {
+                    it.optString("name").equals("ORIGINAL", ignoreCase = true) -> 0
+                    it.optString("name").equals("TEXT", ignoreCase = true) -> 2
+                    else -> 1
+                }
+            }
+
+            for (bundle in candidates) {
+                val bitstreamsUrl = bundle.optJSONObject("_links")
+                    ?.optJSONObject("bitstreams")
                     ?.optString("href")
                     .orEmpty()
-                    .replaceFirst("http://indiacode.gov.in", "https://indiacode.gov.in")
+                    .let(::normalizeIndiaCodeUrl)
                     .ifBlank {
-                        "https://indiacode.gov.in/server/api/core/bitstreams/${bs.optString("uuid")}/content"
+                        "https://indiacode.gov.in/server/api/core/bundles/${bundle.optString("uuid")}/bitstreams"
                     }
 
-                if (bsName.endsWith(".pdf", ignoreCase = true)) return contentUrl
-                if (fallbackUrl == null &&
-                    bundle.optString("name").equals("ORIGINAL", ignoreCase = true) &&
-                    !bsName.endsWith(".jpg", ignoreCase = true) &&
-                    !bsName.endsWith(".png", ignoreCase = true) &&
-                    !bsName.endsWith(".txt", ignoreCase = true)
-                ) {
-                    fallbackUrl = contentUrl
+                val bitstreams = runCatching {
+                    HttpProvider.getJson(bitstreamsUrl)
+                        .optJSONObject("_embedded")
+                        ?.optJSONArray("bitstreams")
+                }.getOrNull() ?: continue
+
+                for (j in 0 until bitstreams.length()) {
+                    val bs = bitstreams.optJSONObject(j) ?: continue
+                    val bsName = bs.optString("name")
+                    val ext = bsName.substringAfterLast(".", "").lowercase()
+                    val contentUrl = bs.optJSONObject("_links")
+                        ?.optJSONObject("content")
+                        ?.optString("href")
+                        .orEmpty()
+                        .let(::normalizeIndiaCodeUrl)
+                        .ifBlank {
+                            "https://indiacode.gov.in/server/api/core/bitstreams/${bs.optString("uuid")}/content"
+                        }
+
+                    if (ext == "pdf") {
+                        return AssetTarget.Download(contentUrl, "pdf", isPdf = true)
+                    }
+                    if (textFallback == null && ext in readableExts) {
+                        textFallback = AssetTarget.Download(contentUrl, ext, isPdf = false)
+                    }
+                    if (externalUrl == null &&
+                        bundle.optString("name").equals("ORIGINAL", ignoreCase = true) &&
+                        ext in externalBinaryExts
+                    ) {
+                        externalUrl = contentUrl
+                    }
                 }
             }
-            if (fallbackUrl != null) return fallbackUrl
         }
-        error("No PDF attached to this India Code record yet")
+
+        if (textFallback != null) return textFallback
+
+        val item = HttpProvider.getJson(normalizeIndiaCodeUrl(doc.detailUrl))
+        return AssetTarget.Text(buildIndiaCodeText(doc, item, externalUrl))
     }
 
-    private fun resolveIndiaCodeText(doc: DocItem): String {
-        val item = HttpProvider.getJson(doc.detailUrl)
+    private fun buildIndiaCodeText(
+        doc: DocItem,
+        item: JSONObject,
+        externalUrl: String? = null
+    ): String {
         val metadata = item.optJSONObject("metadata")
         fun first(key: String): String? = metadata
             ?.optJSONArray(key)
@@ -266,25 +513,60 @@ object DocDownloader {
             ?.optString("value")
             ?.takeIf { it.isNotBlank() && it != "null" }
 
+        fun allValues(key: String): List<String> = buildList {
+            val arr = metadata?.optJSONArray(key) ?: return@buildList
+            for (i in 0 until arr.length()) {
+                val v = arr.optJSONObject(i)?.optString("value")
+                if (!v.isNullOrBlank() && v != "null") add(v)
+            }
+        }
+
         val actName = first("dc.identifier.act_name")
         val sectionNo = first("dc.identifier.section_number")
         val title = item.optString("name")
             .ifBlank { first("dc.title").orEmpty() }
             .ifBlank { doc.title }
         val state = first("dc.identifier.state_name")
+        val ministry = first("dc.contributor.author") ?: first("dc.identifier.ministry")
         val year = first("dc.date.act_year") ?: first("dc.date.issued")?.take(4)
         val rawNote = first("dc.identifier.section_page_note")
-            ?: error("No section text found in this India Code record")
+        val descriptions = (allValues("dc.description.abstract") + allValues("dc.description")).distinct()
+        val handle = item.optString("handle").takeIf { it.isNotBlank() && it != "null" }
+        val webUrl = handle?.let { "https://indiacode.gov.in/handle/$it" }
+            ?: first("dc.identifier.uri")
+                ?.takeIf { it.contains("indiacode.gov.in", ignoreCase = true) }
+                ?.let(::normalizeIndiaCodeUrl)
+            ?: "https://indiacode.gov.in/"
 
         val header = buildString {
             if (!actName.isNullOrBlank()) appendLine(actName)
             if (!sectionNo.isNullOrBlank()) append("Section $sectionNo — ")
             appendLine(title)
-            val meta = listOfNotNull(state, year).joinToString(" • ")
+            val meta = listOfNotNull(ministry, state, year).distinct().joinToString(" • ")
             if (meta.isNotBlank()) appendLine(meta)
+            appendLine("Source: $webUrl")
+            if (!externalUrl.isNullOrBlank()) appendLine("Download: $externalUrl")
             appendLine()
         }
-        return header + htmlToReadableText(rawNote)
+
+        val body = when {
+            !rawNote.isNullOrBlank() -> htmlToReadableText(rawNote)
+            descriptions.isNotEmpty() -> {
+                "No PDF is attached to this record. Available summary:\n\n" +
+                    descriptions.joinToString("\n\n") { htmlToReadableText(it) }
+            }
+            !externalUrl.isNullOrBlank() -> {
+                "No PDF or plain-text copy is attached to this record. Tap Web in the top bar to download the file in your browser."
+            }
+            else -> {
+                "No PDF or text copy is attached to this India Code record yet. Tap Web in the top bar to view the record on indiacode.gov.in."
+            }
+        }
+        return header + body
+    }
+
+    private fun normalizeIndiaCodeUrl(raw: String): String {
+        return raw.replaceFirst(indiaCodeHttpRegex, "https://indiacode.gov.in")
     }
 
     private fun htmlToReadableText(rawHtml: String): String {
@@ -292,8 +574,10 @@ object DocDownloader {
         val normalized = rawHtml
             .replace(Regex("(?i)<br\\s*/?>"), " $token ")
             .replace(Regex("(?i)<hr[^>]*>"), " $token$token ")
-            .replace(Regex("(?i)</?(p|div|li|tr)[^>]*>"), " $token ")
-        return Jsoup.parse(normalized).text()
+            .replace(Regex("(?i)</?(p|div|li|tr|h[1-6]|table)[^>]*>"), " $token ")
+        val parsed = Jsoup.parse(normalized)
+        parsed.select("script, style, nav, footer").remove()
+        return parsed.text()
             .replace(token, "\n")
             .replace(Regex("[ \\t]*\\n[ \\t]*"), "\n")
             .replace(Regex("\\n{3,}"), "\n\n")
@@ -324,7 +608,10 @@ fun LibraryTab(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         items(items, key = { it.key }) { saved ->
-            val available = saved.exists
+            val available = remember(saved.localPath, saved.savedAt) { saved.exists }
+            val extLabel = remember(saved.localPath, saved.doc.format) {
+                File(saved.localPath).extension.uppercase().ifBlank { saved.doc.format.name }
+            }
             ElevatedCard(
                 onClick = { if (available) onOpen(saved) },
                 modifier = Modifier.fillMaxWidth()
@@ -343,7 +630,7 @@ fun LibraryTab(
                             )
                         }
                         Text(
-                            if (available) "${saved.doc.sourceName} • Offline" else "File cleared — re-download from Search",
+                            if (available) "${saved.doc.sourceName} • $extLabel • Offline" else "File cleared — re-download from Search",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (available) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                         )
@@ -524,6 +811,7 @@ fun PdfReaderScreen(
     val handle = handleResult.getOrNull()
     val totalPages = handle?.pageCount ?: 0
     val scope = rememberCoroutineScope()
+    val webUrl = remember(saved.doc) { externalWebUrl(saved.doc) }
 
     var scrollMode by remember { mutableStateOf(prefs.getBoolean("pdf_scroll_mode", true)) }
     var pageIndex by remember(file) { mutableIntStateOf(0) }
@@ -557,7 +845,7 @@ fun PdfReaderScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(saved.doc.title, maxLines = 1) },
+                title = { Text(saved.doc.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
                     IconButton(onClick = onClose) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -614,7 +902,7 @@ fun PdfReaderScreen(
                                     value = pageIndex.coerceIn(0, totalPages - 1).toFloat(),
                                     onValueChange = {
                                         isSliding = true
-                                        pageIndex = it.toInt()
+                                        pageIndex = it.roundToInt().coerceIn(0, totalPages - 1)
                                     },
                                     onValueChangeFinished = {
                                         if (scrollMode) {
@@ -663,11 +951,21 @@ fun PdfReaderScreen(
                     .background(pdfBackdrop(mode)),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    "Could not open PDF: ${handleResult.exceptionOrNull()?.message ?: "unknown error"}",
-                    modifier = Modifier.padding(16.dp),
-                    color = MaterialTheme.colorScheme.error
-                )
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        "Could not open PDF: ${handleResult.exceptionOrNull()?.message ?: "unknown error"}",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    if (webUrl != null) {
+                        OutlinedButton(onClick = { openExternalUrl(context, webUrl) }) {
+                            Text("Open in Browser")
+                        }
+                    }
+                }
             }
         } else if (scrollMode) {
             BoxWithConstraints(
@@ -720,42 +1018,86 @@ fun PdfReaderScreen(
             val bitmap by produceState<Bitmap?>(initialValue = null, handle, pageIndex) {
                 value = withContext(Dispatchers.IO) { handle.renderPage(pageIndex) }
             }
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
                     .background(pdfBackdrop(mode))
                     .clipToBounds()
-                    .pointerInput(pageIndex) {
-                        detectTransformGestures { _, gesturePan, gestureZoom, _ ->
-                            val nextZoom = (pageZoom * gestureZoom).coerceIn(1f, 4f)
-                            pageZoom = nextZoom
-                            pagePan = if (nextZoom > 1f) pagePan + gesturePan else Offset.Zero
-                        }
-                    },
-                contentAlignment = Alignment.Center
             ) {
-                if (bitmap == null) {
-                    CircularProgressIndicator()
-                } else {
-                    Image(
-                        bitmap = bitmap!!.asImageBitmap(),
-                        contentDescription = "Page ${pageIndex + 1}",
-                        contentScale = ContentScale.Fit,
-                        colorFilter = pdfColorFilter(mode),
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer(
-                                scaleX = pageZoom,
-                                scaleY = pageZoom,
-                                translationX = pagePan.x,
-                                translationY = pagePan.y
-                            )
-                    )
+                val maxW = constraints.maxWidth.toFloat()
+                val maxH = constraints.maxHeight.toFloat()
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(pageIndex, maxW, maxH) {
+                            detectTransformGestures { _, gesturePan, gestureZoom, _ ->
+                                val nextZoom = (pageZoom * gestureZoom).coerceIn(1f, 4f)
+                                val maxX = maxW * (nextZoom - 1f) / 2f
+                                val maxY = maxH * (nextZoom - 1f) / 2f
+                                pageZoom = nextZoom
+                                pagePan = if (nextZoom > 1f) {
+                                    Offset(
+                                        x = (pagePan.x + gesturePan.x).coerceIn(-maxX, maxX),
+                                        y = (pagePan.y + gesturePan.y).coerceIn(-maxY, maxY)
+                                    )
+                                } else {
+                                    Offset.Zero
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (bitmap == null) {
+                        CircularProgressIndicator()
+                    } else {
+                        Image(
+                            bitmap = bitmap!!.asImageBitmap(),
+                            contentDescription = "Page ${pageIndex + 1}",
+                            contentScale = ContentScale.Fit,
+                            colorFilter = pdfColorFilter(mode),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(
+                                    scaleX = pageZoom,
+                                    scaleY = pageZoom,
+                                    translationX = pagePan.x,
+                                    translationY = pagePan.y
+                                )
+                        )
+                    }
                 }
             }
         }
     }
+}
+
+private fun chunkTextForLazy(text: String, maxChunkLen: Int = 2500): List<String> {
+    if (text.isEmpty()) return emptyList()
+    val result = mutableListOf<String>()
+    for (para in text.split("\n\n")) {
+        if (para.length <= maxChunkLen) {
+            result += para
+        } else {
+            var start = 0
+            while (start < para.length) {
+                val tentativeEnd = (start + maxChunkLen).coerceAtMost(para.length)
+                val end = if (tentativeEnd < para.length) {
+                    val lastBreak = para.lastIndexOf('\n', tentativeEnd)
+                        .takeIf { it > start + maxChunkLen / 2 }
+                        ?: para.lastIndexOf(' ', tentativeEnd)
+                            .takeIf { it > start + maxChunkLen / 2 }
+                    lastBreak ?: tentativeEnd
+                } else {
+                    tentativeEnd
+                }
+                result += para.substring(start, end).trimEnd()
+                start = end
+                while (start < para.length && para[start].isWhitespace()) start++
+            }
+        }
+    }
+    return result
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -766,12 +1108,28 @@ fun TextReaderScreen(
     onModeChange: (TextMode) -> Unit,
     onClose: () -> Unit
 ) {
+    val context = LocalContext.current
     var fontSize by remember { mutableFloatStateOf(16f) }
     val content by produceState(initialValue = "Loading...", saved.localPath) {
         value = withContext(Dispatchers.IO) {
-            runCatching { File(saved.localPath).readText() }
+            runCatching { readLimitedUtf8(File(saved.localPath), 500_000) }
+                .map { (text, truncated) ->
+                    if (truncated) {
+                        "$text\n\n[Truncated to keep reading smooth. Tap Web in the top bar for the full file.]"
+                    } else {
+                        text
+                    }
+                }
                 .getOrElse { "Could not read file: ${it.message}" }
         }
+    }
+    val webUrl = remember(content, saved.doc) {
+        extractFirstLabeledUrl(content, "Source")
+            ?: extractFirstLabeledUrl(content, "Download")
+            ?: externalWebUrl(saved.doc)
+    }
+    val chunks = remember(content) {
+        if (content.length > 80_000) chunkTextForLazy(content) else emptyList()
     }
 
     val bg = if (mode == TextMode.SEPIA) Color(0xFFF3E7CE) else Color(0xFF141312)
@@ -780,10 +1138,17 @@ fun TextReaderScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(saved.doc.title, maxLines = 1) },
+                title = { Text(saved.doc.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
                     IconButton(onClick = onClose) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    if (webUrl != null) {
+                        TextButton(onClick = { openExternalUrl(context, webUrl) }) {
+                            Text("Web")
+                        }
                     }
                 }
             )
@@ -809,16 +1174,43 @@ fun TextReaderScreen(
             }
         }
     ) { padding ->
-        SelectionContainer {
-            Box(
+        if (content.length <= 80_000) {
+            SelectionContainer {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding)
+                        .background(bg)
+                        .verticalScroll(rememberScrollState())
+                        .padding(18.dp)
+                ) {
+                    Text(
+                        content,
+                        color = fg,
+                        fontSize = fontSize.sp,
+                        lineHeight = (fontSize * 1.55f).sp
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .background(bg)
-                    .verticalScroll(rememberScrollState())
-                    .padding(18.dp)
+                    .background(bg),
+                contentPadding = PaddingValues(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(content, color = fg, fontSize = fontSize.sp, lineHeight = (fontSize * 1.55f).sp)
+                itemsIndexed(chunks, key = { index, _ -> index }) { _, chunk ->
+                    SelectionContainer {
+                        Text(
+                            chunk,
+                            color = fg,
+                            fontSize = fontSize.sp,
+                            lineHeight = (fontSize * 1.55f).sp
+                        )
+                    }
+                }
             }
         }
     }
