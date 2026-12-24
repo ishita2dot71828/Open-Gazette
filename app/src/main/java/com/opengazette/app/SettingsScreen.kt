@@ -1,6 +1,9 @@
 package com.opengazette.app
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -51,6 +54,20 @@ class SettingsStore(context: Context) {
             .putString("text_mode", settings.textMode.name)
             .putString("ogd_api_key", settings.ogdApiKey)
             .apply()
+    }
+}
+
+private fun openLink(context: Context, url: String) {
+    runCatching {
+        val action = if (url.startsWith("mailto:", ignoreCase = true)) {
+            Intent.ACTION_SENDTO
+        } else {
+            Intent.ACTION_VIEW
+        }
+        val intent = Intent(action, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
     }
 }
 
@@ -145,5 +162,141 @@ fun SettingsScreen(
                 color = MaterialTheme.colorScheme.primary
             )
         }
+
+        HorizontalDivider()
+        Text("Credits", style = MaterialTheme.typography.titleMedium)
+        CreditsCard(onOpenLink = { url -> openLink(context, url) })
+    }
+}
+
+@Composable
+private fun CreditsCard(onOpenLink: (String) -> Unit) {
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("OpenGazette — Credits", style = MaterialTheme.typography.titleSmall)
+            Text("Developer: Ishita", style = MaterialTheme.typography.bodyMedium)
+
+            CreditLinkRow(
+                label = "GitHub",
+                value = "https://github.com/ishita2dot71828",
+                url = "https://github.com/ishita2dot71828",
+                onClick = onOpenLink
+            )
+            CreditLinkRow(
+                label = "Email",
+                value = "ishitaroy.2.71828@gmail.com",
+                url = "mailto:ishitaroy.2.71828@gmail.com",
+                onClick = onOpenLink
+            )
+            CreditLinkRow(
+                label = "Repository",
+                value = "https://github.com/ishita2dot71828/Open-Gazette",
+                url = "https://github.com/ishita2dot71828/Open-Gazette",
+                onClick = onOpenLink
+            )
+
+            Spacer(Modifier.height(4.dp))
+            Text("Active Sources", style = MaterialTheme.typography.titleSmall)
+            CreditLinkRow(
+                label = "Digital Library of India",
+                value = "https://archive.org/details/digitallibraryindia",
+                url = "https://archive.org/details/digitallibraryindia",
+                onClick = onOpenLink
+            )
+            CreditLinkRow(
+                label = "Internet Archive API (DLI & Gazette of India)",
+                value = "https://archive.org/advancedsearch.php",
+                url = "https://archive.org/advancedsearch.php",
+                onClick = onOpenLink
+            )
+            CreditLinkRow(
+                label = "India Code",
+                value = "https://indiacode.gov.in",
+                url = "https://indiacode.gov.in",
+                onClick = onOpenLink
+            )
+            CreditLinkRow(
+                label = "eGazette of India",
+                value = "https://egazette.gov.in/",
+                url = "https://egazette.gov.in/",
+                onClick = onOpenLink
+            )
+
+            Spacer(Modifier.height(4.dp))
+            Text("Planned Sources", style = MaterialTheme.typography.titleSmall)
+            CreditLinkRow(
+                label = "Sansad Digital Library",
+                value = "https://elibrary.sansad.in",
+                url = "https://elibrary.sansad.in",
+                onClick = onOpenLink
+            )
+            CreditLinkRow(
+                label = "Open Government Data",
+                value = "https://data.gov.in",
+                url = "https://data.gov.in",
+                onClick = onOpenLink
+            )
+            CreditLinkRow(
+                label = "NITI Aayog",
+                value = "https://niti.gov.in",
+                url = "https://niti.gov.in",
+                onClick = onOpenLink
+            )
+            CreditLinkRow(
+                label = "NCRB",
+                value = "https://ncrb.gov.in",
+                url = "https://ncrb.gov.in",
+                onClick = onOpenLink
+            )
+
+            Spacer(Modifier.height(4.dp))
+            Text("Libraries & Certificates", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "OkHttp, Jsoup, Jetpack Compose, Material 3",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            CreditLinkRow(
+                label = "Let's Encrypt YR1 Intermediate",
+                value = "http://yr1.i.lencr.org/",
+                url = "http://yr1.i.lencr.org/",
+                onClick = onOpenLink
+            )
+
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "App logo by Ishita using Ibis Paint",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun CreditLinkRow(
+    label: String,
+    value: String,
+    url: String,
+    onClick: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick(url) }
+            .padding(vertical = 4.dp)
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            value,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
     }
 }
