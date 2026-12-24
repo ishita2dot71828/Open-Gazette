@@ -15,6 +15,12 @@ import org.jsoup.Jsoup
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.time.LocalDate
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
 
 enum class DocFormat { PDF, TEXT }
 
@@ -71,6 +77,28 @@ object HttpProvider {
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .build()
+        
+    private val relaxedHosts = setOf("egazette.gov.in")
+
+    private val govClient: OkHttpClient by lazy {
+        val trustAll = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+        val sslContext = SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf<TrustManager>(trustAll), SecureRandom())
+        }
+        client.newBuilder()
+            .sslSocketFactory(sslContext.socketFactory, trustAll)
+            .build()
+    }
+
+    fun clientFor(url: String): OkHttpClient {
+        val host = runCatching { url.toHttpUrl().host.lowercase() }.getOrDefault("")
+        return if (relaxedHosts.any { host == it || host.endsWith(".$it") }) govClient else client
+    }
+  
 
     fun buildRequest(url: String, referer: String? = null, accept: String? = null): Request {
         return Request.Builder()
@@ -92,7 +120,7 @@ object HttpProvider {
 
     fun getText(url: String, referer: String? = null, accept: String? = null): String {
         val req = buildRequest(url, referer, accept)
-        client.newCall(req).execute().use { res ->
+                clientFor(url).newCall(req).execute().use { res ->
             if (!res.isSuccessful) error("HTTP ${res.code} from ${req.url.host}")
             return res.body?.string().orEmpty()
         }
