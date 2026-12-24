@@ -14,6 +14,7 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.time.LocalDate
 
 enum class DocFormat { PDF, TEXT }
 
@@ -295,51 +296,70 @@ class EGazetteExtension : GovExtension {
     override val id = "egazette"
     override val name = "eGazette of India"
     override val domain = "egazette.gov.in"
-    override val summary = "Central Extraordinary & Weekly notifications"
+    override val summary = "Central & State/UT gazette notifications"
     override val live = true
 
     private val homeUrl = "https://egazette.gov.in/"
-    private val gazetteIdRegex = Regex("CG-[A-Z]{2}-[EW]-(\\d{2})(\\d{2})(\\d{4})-(\\d{5,7})")
+    private val gazetteIdRegex = Regex(
+        "CG-[A-Z]{2}-[EW]-(\\d{2})(\\d{2})(\\d{4})-(\\d{5,7})",
+        RegexOption.IGNORE_CASE
+    )
     private val sizeRegex = Regex("\\d+(?:\\.\\d+)?\\s*[KMG]?B", RegexOption.IGNORE_CASE)
     private val dateRegex = Regex("\\d{2}-[A-Za-z]{3}-\\d{4}")
 
     override suspend fun browse(page: Int, sort: BrowseSort, apiKey: String): List<DocItem> =
         withContext(Dispatchers.IO) {
-            val sortExpr = if (sort == BrowseSort.POPULAR) "downloads desc" else "addeddate desc"
+            val today = LocalDate.now().toString()
+            val archiveQuery = if (sort == BrowseSort.LATEST) {
+                "collection:gazetteofindia AND date:[1900-01-01 TO $today]"
+            } else {
+                "collection:gazetteofindia"
+            }
+            val sortExpr = if (sort == BrowseSort.POPULAR) "downloads desc" else "date desc"
+
             if (page == 1 && sort == BrowseSort.LATEST) {
                 val liveResult = runCatching { fetchHomepageGazettes() }
                 val archiveResult = runCatching {
-                    fetchArchive("collection:gazetteofindia AND identifier:in.gazette.central*", sortExpr, 1)
-                        .ifEmpty { fetchArchive("collection:gazetteofindia", sortExpr, 1) }
+                    fetchArchive(archiveQuery, sortExpr, 1)
+                        .ifEmpty { fetchArchive("collection:gazetteofindia", "addeddate desc", 1) }
                 }
-                val liveItems = liveResult.getOrDefault(emptyList())
+                val (liveItems, liveNote) = liveResult.getOrDefault(emptyList<DocItem>() to "")
                 val archiveItems = archiveResult.getOrDefault(emptyList())
                 if (liveItems.isEmpty() && archiveItems.isEmpty()) {
                     val err = liveResult.exceptionOrNull() ?: archiveResult.exceptionOrNull()
                     if (err != null) throw err
                 }
+                val diag = if (liveItems.isEmpty()) {
+                    val reason = liveResult.exceptionOrNull()
+                        ?.let { "${it::class.simpleName}: ${it.message}" }
+                        ?: liveNote.ifBlank { "0 rows matched" }
+                    " [Live: $reason]"
+                } else ""
                 val seenNumIds = liveItems.map { it.id }.toSet()
-                return@withContext (liveItems + archiveItems.filterNot {
-                    it.id.substringAfterLast(".") in seenNumIds
-                }).distinctBy { it.id }
+                val archiveFiltered = archiveItems
+                    .filterNot { it.id.substringAfterLast(".") in seenNumIds }
+                    .mapIndexed { idx, item ->
+                        if (idx == 0 && diag.isNotEmpty()) {
+                            item.copy(subtitle = item.subtitle + diag)
+                        } else item
+                    }
+                return@withContext (liveItems + archiveFiltered).distinctBy { it.id }
             }
 
-            fetchArchive("collection:gazetteofindia AND identifier:in.gazette.central*", sortExpr, page)
-                .ifEmpty { fetchArchive("collection:gazetteofindia", sortExpr, page) }
+            val items = fetchArchive(archiveQuery, sortExpr, page)
+            if (items.isNotEmpty() || sort != BrowseSort.LATEST) items
+            else fetchArchive("collection:gazetteofindia", "addeddate desc", page)
         }
 
     override suspend fun search(query: String, apiKey: String): List<DocItem> =
         withContext(Dispatchers.IO) {
             val trimmed = query.trim()
-            val centralHits = fetchArchive(
-                "collection:gazetteofindia AND identifier:in.gazette.central* AND ($trimmed)",
-                "addeddate desc",
+            val archiveHits = fetchArchive(
+                "collection:gazetteofindia AND ($trimmed)",
+                "date desc",
                 1
             )
-            val archiveHits = centralHits.ifEmpty {
-                fetchArchive("collection:gazetteofindia AND ($trimmed)", "addeddate desc", 1)
-            }
-            val liveHits = runCatching { fetchHomepageGazettes() }
+            val liveHits = runCatching { fetchHomepageGazettes().first }
                 .getOrDefault(emptyList())
                 .filter {
                     it.title.contains(trimmed, ignoreCase = true) ||
@@ -351,7 +371,7 @@ class EGazetteExtension : GovExtension {
             }).distinctBy { it.id }
         }
 
-    private fun fetchHomepageGazettes(): List<DocItem> {
+    private fun fetchHomepageGazettes(): Pair<List<DocItem>, String> {
         val html = HttpProvider.getText(homeUrl)
         val doc = Jsoup.parse(html, homeUrl)
         val fromRows = doc.select("tr")
@@ -367,14 +387,56 @@ class EGazetteExtension : GovExtension {
                 buildLiveItem(match, cells)
             }
 
-        val parsed = if (fromRows.isNotEmpty()) {
-            fromRows
+        val fromLinks = if (fromRows.isNotEmpty()) {
+            emptyList()
         } else {
-            gazetteIdRegex.findAll(doc.body()?.text().orEmpty())
+            doc.select("a[href]").mapNotNull { a ->
+                val abs = a.absUrl("href").ifBlank { return@mapNotNull null }
+                val cleanPath = abs.substringBefore("?")
+                if (!abs.contains("WriteReadData", ignoreCase = true) &&
+                    !cleanPath.endsWith(".pdf", ignoreCase = true)
+                ) return@mapNotNull null
+                val rowText = a.parents().firstOrNull { it.tagName() == "tr" }
+                    ?.text()?.trim().orEmpty()
+                val label = a.text().trim()
+                    .takeIf { it.isNotBlank() && !it.equals("Download", true) && !it.equals("View", true) }
+                    ?: rowText.take(120).ifBlank { cleanPath.substringAfterLast("/") }
+                val numId = cleanPath.substringAfterLast("/")
+                    .substringBefore(".")
+                    .ifBlank { abs.hashCode().toString() }
+                DocItem(
+                    id = numId,
+                    sourceId = id,
+                    sourceName = name,
+                    title = label,
+                    subtitle = listOfNotNull(
+                        "Live",
+                        dateRegex.find(rowText)?.value,
+                        gazetteIdRegex.find(rowText)?.value
+                    ).joinToString(" • "),
+                    detailUrl = abs,
+                    format = DocFormat.PDF
+                )
+            }
+        }
+
+        val parsed = when {
+            fromRows.isNotEmpty() -> fromRows
+            fromLinks.isNotEmpty() -> fromLinks
+            else -> gazetteIdRegex.findAll(doc.body()?.text().orEmpty())
                 .map { match -> buildLiveItem(match, emptyList()) }
                 .toList()
-        }
-        return parsed.distinctBy { it.id }
+        }.distinctBy { it.id }
+
+        val note = if (parsed.isEmpty()) {
+            val pageTitle = doc.title().trim().take(40).ifBlank { "no title" }
+            val pdfCount = doc.select("a[href]").count {
+                val h = it.attr("href")
+                h.contains("pdf", ignoreCase = true) || h.contains("WriteReadData", ignoreCase = true)
+            }
+            "0 matches (len=${html.length}, pdfs=$pdfCount, title=$pageTitle)"
+        } else ""
+        return parsed to note
     }
 
     private fun buildLiveItem(match: MatchResult, cells: List<String>): DocItem {
@@ -383,7 +445,7 @@ class EGazetteExtension : GovExtension {
         val mm = match.groupValues[2]
         val year = match.groupValues[3]
         val numId = match.groupValues[4]
-        val kind = if (gazetteId.contains("-W-")) "Weekly" else "Extraordinary"
+        val kind = if (gazetteId.contains("-W-", ignoreCase = true)) "Weekly" else "Extraordinary"
 
         val sizeText = cells.firstOrNull { sizeRegex.matches(it) }
         val cleanParts = cells.filterNot { cell ->
@@ -460,6 +522,9 @@ class EGazetteExtension : GovExtension {
                 .trim()
                 .replace(Regex("(?i)\\s+(?=(?:$archiveFieldNames)\\s*:)"), "\n")
 
+            val scopeTag = if (identifier.startsWith("in.gazette.central", ignoreCase = true)) {
+                "Central"
+            } else null
             val ministry = extractField(flatDesc, "Ministry")
                 ?: creator.takeIf { it.isNotBlank() }
             val department = extractField(flatDesc, "Department")
@@ -472,6 +537,7 @@ class EGazetteExtension : GovExtension {
 
             val title = subject ?: baseTitle
             val subtitle = listOfNotNull(
+                scopeTag,
                 ministry,
                 department?.takeIf { !it.equals(ministry, ignoreCase = true) },
                 office?.takeIf { !it.equals(department, ignoreCase = true) },
@@ -505,8 +571,8 @@ class EGazetteExtension : GovExtension {
                     !it.startsWith("This Gazette may contain", ignoreCase = true)
             }
     }
-
 }
+
 
 class PendingExtension(
     override val id: String,
