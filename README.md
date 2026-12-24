@@ -9,7 +9,7 @@ App includes 7 Government official website extensions written below.
 3. Open Government Data (data.gov.in) — survey datasets, statistics, sector reports
 4. NITI Aayog (niti.gov.in) — policy papers, analytical surveys, sector studies
 5. NCRB (ncrb.gov.in) — Crime in India, Prison Statistics, Accidental Deaths & Suicides reports
-6. Indian Code (indiacode.gov.in) — judgments and case records
+6. India Code (indiacode.gov.in) — judgments and case records
 7. Digital Library of India (archive.org/details/digitallibraryindia) — Indian public library scans, gazettes, and books
 
 
