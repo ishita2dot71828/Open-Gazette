@@ -34,6 +34,18 @@ jobs:
           keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | grep SHA256
           APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
           "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk
+      - name: Inspect egazette CA chain
+        run: |
+          timeout 15 openssl s_client -showcerts -servername egazette.gov.in -connect egazette.gov.in:443 </dev/null >/tmp/chain.txt 2>/tmp/ssl_err.txt || true
+          [ -s /tmp/chain.txt ] || { echo "No TLS response"; head -n 5 /tmp/ssl_err.txt; exit 0; }
+          grep -E "Verify return code|verify error|depth=" /tmp/chain.txt /tmp/ssl_err.txt || true
+          awk 'BEGIN{c=0} /BEGIN CERTIFICATE/{f="/tmp/cert_"c".pem"} f{print > f} /END CERTIFICATE/{close(f); f=""; c++}' /tmp/chain.txt
+          for f in /tmp/cert_*.pem; do
+            [ -e "$f" ] || continue
+            echo "=== $f ==="
+            openssl x509 -in "$f" -noout -subject -issuer -dates || true
+            openssl x509 -in "$f" -noout -ext authorityInfoAccess || true
+          done
 
       - uses: actions/upload-artifact@v4
         with:
